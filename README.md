@@ -58,13 +58,13 @@ npm test
 
 ## Deploy with Render
 
-The repository includes `render.yaml` for a full-stack Render deployment. The Blueprint uses Node.js, mounts a 1 GB persistent disk at `/var/data`, stores SQLite at `/var/data/vme.sqlite`, enables the `/healthz` health check, and generates an authentication secret.
+The repository includes `render.yaml` for a free full-stack Render deployment. The Blueprint uses Node.js, stores SQLite in the application directory, enables the `/healthz` health check, and generates an authentication secret.
 
 Before deployment:
 
 1. Push this repository to GitHub.
 2. In Render, create a Blueprint from the GitHub repository.
 3. Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASSWORD`, and `SMTP_FROM` in the service environment.
-4. Deploy the service. The Starter plan is required for the persistent SQLite disk.
+4. Deploy the service.
 
-A free or ephemeral instance can run VME, but accounts and sessions may be lost whenever the instance restarts. Backups and secret management should be reviewed before public production use.
+The free instance runs VME but has ephemeral storage. Accounts, registrations, sessions, and verification state may be lost when the instance restarts or is idle for a period. For permanent SQLite storage, change the Blueprint back to the paid Starter plan and restore the persistent disk configuration.
