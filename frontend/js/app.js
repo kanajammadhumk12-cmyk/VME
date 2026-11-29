@@ -53,7 +53,7 @@ const state = {
   ],
 
   // Booking Wizard Step & State
-  addVehicleDraft: { type: '', brand: '', model: '' },
+  addVehicleDraft: { type: '', brand: '', model: '', regNumber: '' },
   bookingStep: 1,
   bookingDraft: {
     vehicleType: 'ev_cars',
@@ -2055,9 +2055,10 @@ function initVehicleGarage() {
   renderVehicleGarage();
   const typeGrid = document.getElementById('addVehicleTypesGrid');
   const brandModelGrid = document.getElementById('addVehicleBrandModelGrid');
+  const registrationInput = document.getElementById('addVehicleRegistrationNumber');
   const addVehicleForm = document.getElementById('addVehicleForm');
   const addVehicleDialog = document.getElementById('addVehicleModal');
-  if (!typeGrid || !brandModelGrid || !addVehicleForm || !addVehicleDialog) return;
+  if (!typeGrid || !brandModelGrid || !registrationInput || !addVehicleForm || !addVehicleDialog) return;
 
   renderAddVehicleTypeOptions();
   typeGrid.addEventListener('click', event => {
@@ -2067,6 +2068,10 @@ function initVehicleGarage() {
   brandModelGrid.addEventListener('click', event => {
     const modelButton = event.target.closest('[data-add-vehicle-model]');
     if (modelButton) selectAddVehicleModel(modelButton.dataset.addVehicleBrand, modelButton.dataset.addVehicleModel);
+  });
+  registrationInput.addEventListener('input', event => {
+    state.addVehicleDraft.regNumber = event.target.value;
+    updateAddVehicleSubmitButton();
   });
   addVehicleForm.addEventListener('submit', handleAddVehicleSubmit);
   addVehicleDialog.addEventListener('close', () => addVehicleDialog.classList.remove('active'));
@@ -2090,7 +2095,11 @@ function renderAddVehicleTypeOptions() {
 }
 
 function selectAddVehicleType(typeId) {
-  state.addVehicleDraft = { type: typeId, brand: '', model: '' };
+  state.addVehicleDraft = { type: typeId, brand: '', model: '', regNumber: '' };
+  const registrationInput = document.getElementById('addVehicleRegistrationNumber');
+  const registrationGroup = document.getElementById('addVehicleRegistrationGroup');
+  if (registrationInput) registrationInput.value = '';
+  if (registrationGroup) registrationGroup.hidden = true;
   renderAddVehicleTypeOptions();
   renderAddVehicleBrandModels();
 }
@@ -2127,23 +2136,35 @@ function renderAddVehicleBrandModels() {
 function selectAddVehicleModel(brand, model) {
   state.addVehicleDraft.brand = brand;
   state.addVehicleDraft.model = model;
+  const registrationGroup = document.getElementById('addVehicleRegistrationGroup');
+  if (registrationGroup) registrationGroup.hidden = false;
   renderAddVehicleBrandModels();
 }
 
 function updateAddVehicleSubmitButton() {
   const submitButton = document.getElementById('addVehicleSubmitButton');
   if (submitButton) {
-    submitButton.disabled = !state.addVehicleDraft.type || !state.addVehicleDraft.brand || !state.addVehicleDraft.model;
+    submitButton.disabled =
+      !state.addVehicleDraft.type ||
+      !state.addVehicleDraft.brand ||
+      !state.addVehicleDraft.model ||
+      !state.addVehicleDraft.regNumber.trim();
   }
 }
 
 function handleAddVehicleSubmit(event) {
   event.preventDefault();
-  const { type, brand, model } = state.addVehicleDraft;
+  const { type, brand, model, regNumber } = state.addVehicleDraft;
   const models = getVehicleCatalog(type)[brand] || [];
 
   if (!models.includes(model)) {
     showToast('Choose a model from the selected vehicle brand.', 'error');
+    return;
+  }
+
+  const registrationNumber = regNumber.trim();
+  if (!registrationNumber) {
+    showToast('Enter the vehicle registration number.', 'error');
     return;
   }
 
@@ -2154,7 +2175,7 @@ function handleAddVehicleSubmit(event) {
     typeName: vehicleType.name,
     brand,
     model,
-    regNumber: '',
+    regNumber: registrationNumber,
     year: '',
     batteryHealth: 'Not recorded',
     lastService: 'Not recorded'
@@ -2223,7 +2244,9 @@ window.addNewVehicleModal = function() {
   if (!dialog || !form) return;
 
   form.reset();
-  state.addVehicleDraft = { type: '', brand: '', model: '' };
+  state.addVehicleDraft = { type: '', brand: '', model: '', regNumber: '' };
+  const registrationGroup = document.getElementById('addVehicleRegistrationGroup');
+  if (registrationGroup) registrationGroup.hidden = true;
   renderAddVehicleTypeOptions();
   renderAddVehicleBrandModels();
   updateAddVehicleSubmitButton();

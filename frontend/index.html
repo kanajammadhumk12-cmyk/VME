@@ -1344,6 +1344,19 @@
         <legend class="form-label">Choose brand and model</legend>
         <div id="addVehicleBrandModelGrid" class="add-vehicle-brand-model-grid"></div>
       </fieldset>
+      <div class="form-group" id="addVehicleRegistrationGroup" hidden>
+        <label class="form-label" for="addVehicleRegistrationNumber">Vehicle registration number</label>
+        <input
+          type="text"
+          class="form-input"
+          id="addVehicleRegistrationNumber"
+          name="registrationNumber"
+          placeholder="e.g. KA 03 MK 7721"
+          autocomplete="off"
+          maxlength="20"
+          required
+        >
+      </div>
       <div style="display: flex; justify-content: flex-end; gap: 0.75rem; margin-top: 1.25rem;">
         <button class="btn-secondary" type="button" onclick="closeAddVehicleModal()">Cancel</button>
         <button class="btn-primary" id="addVehicleSubmitButton" type="submit" disabled>

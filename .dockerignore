@@ -8,6 +8,7 @@ npm-debug.log
 Dockerfile
 render.yaml
 Procfile
+.github
 README.md
 backend/data/*.sqlite
 backend/data/*.sqlite-shm

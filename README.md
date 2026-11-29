@@ -2,6 +2,15 @@
 
 VME includes a browser frontend and a Node.js backend with SQLite-backed user accounts, scrypt password hashing, email verification, and secure HTTP-only sessions.
 
+## Project documentation
+
+- [Product requirements](PRD.md)
+- [Design](DESIGN.md)
+- [Architecture](ARCHICECTECTURE.md)
+- [Database](DATABASE.md)
+- [API](API.md)
+- [Agent and prompt guide](AGENTS.md)
+
 - `frontend/` contains the HTML, CSS, and browser JavaScript.
 - `backend/` contains the HTTP server and authentication service.
 - User records and sessions are stored in `backend/data/vme.sqlite` by default. Set `VME_DB_PATH` to use a different SQLite file.
@@ -46,3 +55,16 @@ Run the authentication tests with:
 ```powershell
 npm test
 ```
+
+## Deploy with Render
+
+The repository includes `render.yaml` for a full-stack Render deployment. The Blueprint uses Node.js, mounts a 1 GB persistent disk at `/var/data`, stores SQLite at `/var/data/vme.sqlite`, enables the `/healthz` health check, and generates an authentication secret.
+
+Before deployment:
+
+1. Push this repository to GitHub.
+2. In Render, create a Blueprint from the GitHub repository.
+3. Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASSWORD`, and `SMTP_FROM` in the service environment.
+4. Deploy the service. The Starter plan is required for the persistent SQLite disk.
+
+A free or ephemeral instance can run VME, but accounts and sessions may be lost whenever the instance restarts. Backups and secret management should be reviewed before public production use.

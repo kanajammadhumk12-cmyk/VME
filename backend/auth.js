@@ -435,7 +435,11 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
         SELECT sent_at FROM email_verification_codes WHERE user_id = ?
       `, [existing.id]);
       if (previousCode && Date.now() - previousCode.sent_at < RESEND_DELAY_MS) {
-        throw new AuthError(429, 'Please wait a minute before requesting another verification code.');
+        sendJson(res, 202, {
+          message: 'If a pending account exists for this information, a verification code has been sent.',
+          expiresInSeconds: Math.floor(VERIFICATION_DURATION_MS / 1000)
+        });
+        return;
       }
     }
 

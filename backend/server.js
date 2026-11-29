@@ -143,9 +143,20 @@ function serveStaticFile(req, res, requestUrl) {
 async function handleRequest(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=(self)');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://cdn.jsdelivr.net https://images.unsplash.com; connect-src 'self'"
+  );
 
   const requestUrl = parseRequestUrl(req, res);
   if (!requestUrl) return;
+
+  if (requestUrl.pathname === '/healthz' && req.method === 'GET') {
+    sendJson(res, 200, { status: 'ok', service: 'vme' });
+    return;
+  }
 
   if (requestUrl.pathname.startsWith('/api/auth/') || requestUrl.pathname === '/api/technicians') {
     await handleAuthRequest(req, res);
