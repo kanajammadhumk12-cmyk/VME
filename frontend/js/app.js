@@ -2738,6 +2738,12 @@ function initAuthModals() {
       updateRegisterFormFields(e.target.value);
     });
   }
+
+  const regVerificationChannel = document.getElementById('regVerificationChannel');
+  if (regVerificationChannel) {
+    regVerificationChannel.addEventListener('change', updateRegistrationVerificationFields);
+  }
+  updateRegistrationVerificationFields();
 }
 
 function openAuthModal(tab = 'login') {
@@ -2828,6 +2834,15 @@ function updateRegisterFormFields(role) {
   if (mechanicFields) mechanicFields.style.display = role === 'mechanic' ? 'block' : 'none';
   if (electricianFields) electricianFields.style.display = role === 'electrician' ? 'block' : 'none';
   if (technicianLocationFields) technicianLocationFields.style.display = role === 'customer' ? 'none' : 'block';
+  updateRegistrationVerificationFields();
+}
+
+function updateRegistrationVerificationFields() {
+  const channel = document.getElementById('regVerificationChannel')?.value || 'email';
+  const label = document.getElementById('regVerificationCodeLabel');
+  const button = document.getElementById('sendRegistrationCodeButton');
+  if (label) label.textContent = channel === 'phone' ? 'SMS Verification Code:' : 'Email Verification Code:';
+  if (button) button.textContent = channel === 'phone' ? 'Send SMS Code' : 'Send Email Code';
 }
 
 window.captureTechnicianLocation = function() {
@@ -2964,6 +2979,7 @@ window.generateRegistrationOtp = async function() {
   const role = document.getElementById('regRoleSelect').value;
   const latitude = document.getElementById('regLatitude').value;
   const longitude = document.getElementById('regLongitude').value;
+  const rolePrefix = role === 'mechanic' ? 'mechanic' : role === 'electrician' ? 'electrician' : null;
   if (role !== 'customer' && (!latitude || !longitude)) {
     showToast('Share your workshop location before registering as a technician.', 'error');
     return;
@@ -2977,10 +2993,18 @@ window.generateRegistrationOtp = async function() {
       username: document.getElementById('regUsernameInput').value,
       email: document.getElementById('regEmailInput').value,
       phone: document.getElementById('regPhoneInput').value,
+      verificationChannel: document.getElementById('regVerificationChannel').value,
       password,
       role,
       latitude: latitude ? Number(latitude) : undefined,
-      longitude: longitude ? Number(longitude) : undefined
+      longitude: longitude ? Number(longitude) : undefined,
+      ...(rolePrefix ? {
+        workshopName: document.getElementById(`${rolePrefix}WorkshopName`).value,
+        experienceYears: document.getElementById(`${rolePrefix}Experience`).value,
+        city: document.getElementById(`${rolePrefix}City`).value,
+        serviceAreaLimit: document.getElementById(`${rolePrefix}ServiceArea`).value,
+        specializations: document.getElementById(`${rolePrefix}Specializations`).value
+      } : {})
     });
     showToast(result.message, 'success');
     document.getElementById('regOtpInput').focus();
@@ -3084,27 +3108,32 @@ window.handleRegisterSubmit = async function(e) {
   const email = document.getElementById('regEmailInput')?.value.trim();
   const confirmPass = document.getElementById('regConfirmPasswordInput')?.value;
   const otp = document.getElementById('regOtpInput')?.value;
+  const verificationChannel = document.getElementById('regVerificationChannel')?.value || 'email';
   const password = document.getElementById('regPasswordInput')?.value;
   if (password !== confirmPass) {
     showToast('Passwords do not match.', 'error');
     return;
   }
   if (!otp) {
-    showToast('Send the email verification code before completing registration.', 'error');
+    showToast(`Send the ${verificationChannel === 'phone' ? 'SMS' : 'email'} verification code before completing registration.`, 'error');
     return;
   }
 
   const button = document.querySelector('#registerFormContainer button[type="submit"]');
   if (button) button.disabled = true;
   try {
-    const result = await authApiRequest('/api/auth/verify-email', { email, code: otp });
+    const result = await authApiRequest('/api/auth/verify-registration', {
+      email,
+      code: otp,
+      verificationChannel
+    });
     const user = result.user;
     if (user.role === 'mechanic' || user.role === 'electrician') {
       showRegistrationSuccessModal(user);
     } else {
       applyAuthenticatedUser(user);
       closeAuthModal();
-      showToast(`Your email is verified. Welcome, ${user.name}!`, 'success');
+      showToast(`Your ${verificationChannel === 'phone' ? 'mobile number' : 'email'} is verified. Welcome, ${user.name}!`, 'success');
     }
   } catch (error) {
     showToast(error.message, 'error');

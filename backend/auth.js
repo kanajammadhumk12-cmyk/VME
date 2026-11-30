@@ -121,19 +121,40 @@ function normalizeRegistration(body) {
   const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
   const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
   const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
+  const phoneE164 = rawPhone.replace(/[\s().-]/g, '');
   const phone = rawPhone.replace(/\D/g, '');
   const password = typeof body.password === 'string' ? body.password : '';
   const role = typeof body.role === 'string' ? body.role.trim().toLowerCase() : '';
+  const verificationChannel = typeof body.verificationChannel === 'string'
+    ? body.verificationChannel.trim().toLowerCase()
+    : 'email';
 
   if (name.length < 2 || name.length > 100) throw new AuthError(400, 'Enter a name between 2 and 100 characters.');
   if (!/^[a-z0-9_.-]{3,30}$/.test(username)) throw new AuthError(400, 'Username must be 3–30 characters and use letters, numbers, dots, underscores, or hyphens.');
   if (!isValidEmail(email)) throw new AuthError(400, 'Enter a valid email address.');
-  if (phone.length < 7 || phone.length > 15) throw new AuthError(400, 'Enter a valid phone number with 7–15 digits.');
+  if (!/^\+[1-9]\d{7,14}$/.test(phoneE164)) {
+    throw new AuthError(400, 'Enter a mobile number in international format, including its + country code.');
+  }
   if (password.length < 12 || password.length > 128) throw new AuthError(400, 'Password must be between 12 and 128 characters.');
   if (!VALID_ROLES.has(role)) throw new AuthError(400, 'Select a valid account type.');
+  if (!['email', 'phone'].includes(verificationChannel)) {
+    throw new AuthError(400, 'Choose email or mobile phone for the verification code.');
+  }
   const coordinates = normalizeTechnicianLocation(body, role);
+  const technicianProfile = normalizeTechnicianProfile(body, role);
 
-  return { name, username, email, phone, password, role, ...coordinates };
+  return {
+    name,
+    username,
+    email,
+    phone,
+    phoneE164,
+    password,
+    role,
+    verificationChannel,
+    ...coordinates,
+    ...technicianProfile
+  };
 }
 
 function normalizeTechnicianLocation(body, role) {
@@ -145,6 +166,43 @@ function normalizeTechnicianLocation(body, role) {
     throw new AuthError(400, 'Share a valid workshop location to register as a technician.');
   }
   return { latitude, longitude };
+}
+
+function normalizeTechnicianProfile(body, role) {
+  if (role === 'customer') return { technicianProfile: null };
+
+  const profileText = (key, label, maxLength, fallback = '') => {
+    if (body[key] === undefined) return fallback;
+    if (typeof body[key] !== 'string') throw new AuthError(400, `${label} must be text.`);
+    const value = body[key].trim();
+    if (value.length > maxLength) throw new AuthError(400, `${label} must be ${maxLength} characters or fewer.`);
+    return value;
+  };
+  const rawExperience = body.experienceYears;
+  if (rawExperience !== undefined && typeof rawExperience !== 'number' && typeof rawExperience !== 'string') {
+    throw new AuthError(400, 'Enter experience as a whole number between 0 and 80 years.');
+  }
+  const experienceYears = rawExperience === undefined || (typeof rawExperience === 'string' && !rawExperience.trim())
+    ? 1
+    : Number(rawExperience);
+  if (!Number.isInteger(experienceYears) || experienceYears < 0 || experienceYears > 80) {
+    throw new AuthError(400, 'Enter experience as a whole number between 0 and 80 years.');
+  }
+
+  return {
+    technicianProfile: {
+      workshopName: profileText('workshopName', 'Workshop name', 150),
+      experienceYears,
+      city: profileText('city', 'City', 100, 'Bengaluru') || 'Bengaluru',
+      serviceAreaLimit: profileText(
+        'serviceAreaLimit',
+        'Service area',
+        100,
+        role === 'mechanic' ? '15 km radius' : '20 km radius'
+      ),
+      specializations: profileText('specializations', 'Specializations', 500)
+    }
+  };
 }
 
 function parseCoordinate(value) {
@@ -174,7 +232,42 @@ function isValidCode(value) {
   return typeof value === 'string' && VERIFICATION_CODE_RE.test(value);
 }
 
-function createAuthService({ createTransport = nodemailer.createTransport } = {}) {
+async function sendTwilioSms(to, code, purpose = 'verification') {
+  const accountSid = process.env.TWILIO_ACCOUNT_SID;
+  const authToken = process.env.TWILIO_AUTH_TOKEN;
+  const messagingServiceSid = process.env.TWILIO_MESSAGING_SERVICE_SID;
+  const from = process.env.TWILIO_FROM;
+  if (!accountSid || !authToken || (!messagingServiceSid && !from)) {
+    throw new AuthError(503, 'Phone verification is not configured. Set the Twilio credentials and sender in the server environment.');
+  }
+
+  const parameters = new URLSearchParams({
+    To: to,
+    Body: `Your VME ${purpose} code is ${code}. It expires in 10 minutes.`
+  });
+  if (messagingServiceSid) parameters.set('MessagingServiceSid', messagingServiceSid);
+  else parameters.set('From', from);
+
+  const response = await fetch(
+    `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/Messages.json`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString('base64')}`,
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: parameters,
+      signal: AbortSignal.timeout(15000)
+    }
+  );
+  await response.text();
+  if (!response.ok) throw new Error(`Twilio rejected the SMS request (HTTP ${response.status}).`);
+}
+
+function createAuthService({
+  createTransport = nodemailer.createTransport,
+  sendSms = sendTwilioSms
+} = {}) {
   const databasePath = process.env.VME_DB_PATH || path.join(__dirname, 'data', 'vme.sqlite');
   fs.mkdirSync(path.dirname(databasePath), { recursive: true });
   let secret = process.env.AUTH_SECRET;
@@ -208,6 +301,19 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
       latitude REAL,
       longitude REAL,
       email_verified INTEGER NOT NULL DEFAULT 0,
+      phone_verified INTEGER NOT NULL DEFAULT 0,
+      registration_verified INTEGER NOT NULL DEFAULT 0,
+      verification_channel TEXT NOT NULL DEFAULT 'email' CHECK (verification_channel IN ('email', 'phone')),
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS technician_profiles (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      workshop_name TEXT NOT NULL DEFAULT '',
+      experience_years INTEGER NOT NULL DEFAULT 1 CHECK (experience_years BETWEEN 0 AND 80),
+      city TEXT NOT NULL DEFAULT 'Bengaluru',
+      service_area_limit TEXT NOT NULL DEFAULT '15 km radius',
+      specializations TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL
     );
 
@@ -219,9 +325,18 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
       sent_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS phone_verification_codes (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      code_hash TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      sent_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS password_reset_codes (
       user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
       code_hash TEXT NOT NULL,
+      channel TEXT NOT NULL DEFAULT 'email' CHECK (channel IN ('email', 'phone')),
       expires_at INTEGER NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0,
       sent_at INTEGER NOT NULL
@@ -236,12 +351,23 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
 
     CREATE INDEX IF NOT EXISTS auth_sessions_expires_at_idx ON auth_sessions(expires_at);
     CREATE INDEX IF NOT EXISTS verification_codes_expires_at_idx ON email_verification_codes(expires_at);
+    CREATE INDEX IF NOT EXISTS phone_verification_codes_expires_at_idx ON phone_verification_codes(expires_at);
   `);
 
   const userColumns = new Set(database.prepare('PRAGMA table_info(users)').all().map(column => column.name));
   if (!userColumns.has('latitude')) database.exec('ALTER TABLE users ADD COLUMN latitude REAL');
   if (!userColumns.has('longitude')) database.exec('ALTER TABLE users ADD COLUMN longitude REAL');
   if (!userColumns.has('registration_id')) database.exec('ALTER TABLE users ADD COLUMN registration_id TEXT');
+  if (!userColumns.has('phone_verified')) database.exec('ALTER TABLE users ADD COLUMN phone_verified INTEGER NOT NULL DEFAULT 0');
+  if (!userColumns.has('registration_verified')) database.exec('ALTER TABLE users ADD COLUMN registration_verified INTEGER NOT NULL DEFAULT 0');
+  if (!userColumns.has('verification_channel')) {
+    database.exec("ALTER TABLE users ADD COLUMN verification_channel TEXT NOT NULL DEFAULT 'email'");
+  }
+  database.exec('UPDATE users SET registration_verified = 1 WHERE email_verified = 1 AND registration_verified = 0');
+  const resetColumns = new Set(database.prepare('PRAGMA table_info(password_reset_codes)').all().map(column => column.name));
+  if (!resetColumns.has('channel')) {
+    database.exec("ALTER TABLE password_reset_codes ADD COLUMN channel TEXT NOT NULL DEFAULT 'email'");
+  }
   database.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_registration_id_idx ON users(registration_id)');
 
   function execute(sql, parameters = []) {
@@ -287,6 +413,7 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
   const ready = Promise.resolve();
   execute('DELETE FROM auth_sessions WHERE expires_at <= ?', [Date.now()]);
   execute('DELETE FROM email_verification_codes WHERE expires_at <= ?', [Date.now()]);
+  execute('DELETE FROM phone_verification_codes WHERE expires_at <= ?', [Date.now()]);
   execute('DELETE FROM password_reset_codes WHERE expires_at <= ?', [Date.now()]);
 
   const rateLimits = new Map();
@@ -418,31 +545,34 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
   }
 
   async function register(req, res) {
-    rateLimit(req, 'register', 5, 15 * 60 * 1000);
     const body = await readJson(req);
     const input = normalizeRegistration(body);
-    const { from } = getSmtpTransport();
+    const emailFrom = input.verificationChannel === 'email' ? getSmtpTransport().from : null;
+    const verificationTable = input.verificationChannel === 'email'
+      ? 'email_verification_codes'
+      : 'phone_verification_codes';
     const existing = await first(`
       SELECT * FROM users WHERE email = ? OR LOWER(username) = LOWER(?) OR phone = ?
     `, [input.email, input.username, input.phone]);
 
-    if (existing?.email_verified) {
+    if (existing?.registration_verified) {
       throw new AuthError(409, 'An account already exists with that email, username, or phone number.');
     }
 
     if (existing) {
-      const previousCode = await first(`
-        SELECT sent_at FROM email_verification_codes WHERE user_id = ?
-      `, [existing.id]);
+      const previousChannel = existing.verification_channel || 'email';
+      const previousTable = previousChannel === 'email' ? 'email_verification_codes' : 'phone_verification_codes';
+      const previousCode = await first(`SELECT sent_at FROM ${previousTable} WHERE user_id = ?`, [existing.id]);
       if (previousCode && Date.now() - previousCode.sent_at < RESEND_DELAY_MS) {
         sendJson(res, 202, {
-          message: 'If a pending account exists for this information, a verification code has been sent.',
+          message: `A verification code was sent recently by ${previousChannel}. Check it or wait before requesting another.`,
           expiresInSeconds: Math.floor(VERIFICATION_DURATION_MS / 1000)
         });
         return;
       }
     }
 
+    rateLimit(req, 'register', 5, 15 * 60 * 1000);
     const { hash: passwordHash, salt: passwordSalt } = await hashPassword(input.password);
     const now = Date.now();
     const userId = existing?.id || randomBytes(16).toString('hex');
@@ -456,26 +586,76 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
       if (existing) {
         execute(`
           UPDATE users SET full_name = ?, username = ?, email = ?, phone = ?,
-              password_hash = ?, password_salt = ?, role = ?, latitude = ?, longitude = ?, registration_id = ?
-          WHERE id = ? AND email_verified = 0
-          `, [input.name, input.username, input.email, input.phone, passwordHash, passwordSalt, input.role, input.latitude, input.longitude, registrationId, userId]);
+              password_hash = ?, password_salt = ?, role = ?, latitude = ?, longitude = ?,
+              registration_id = ?, verification_channel = ?
+          WHERE id = ? AND registration_verified = 0
+          `, [
+          input.name,
+          input.username,
+          input.email,
+          input.phone,
+          passwordHash,
+          passwordSalt,
+          input.role,
+          input.latitude,
+          input.longitude,
+          registrationId,
+          input.verificationChannel,
+          userId
+        ]);
       } else {
         execute(`
             INSERT INTO users (
               id, registration_id, full_name, username, email, phone, password_hash, password_salt, role,
-              latitude, longitude, email_verified, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-          `, [userId, registrationId, input.name, input.username, input.email, input.phone, passwordHash, passwordSalt, input.role, input.latitude, input.longitude, now]);
+              latitude, longitude, verification_channel, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `, [
+          userId,
+          registrationId,
+          input.name,
+          input.username,
+          input.email,
+          input.phone,
+          passwordHash,
+          passwordSalt,
+          input.role,
+          input.latitude,
+          input.longitude,
+          input.verificationChannel,
+          now
+        ]);
       }
 
+      if (input.technicianProfile) {
+        const profile = input.technicianProfile;
+        execute(`
+          INSERT INTO technician_profiles (
+            user_id, workshop_name, experience_years, city, service_area_limit, specializations, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(user_id) DO UPDATE SET
+            workshop_name = excluded.workshop_name,
+            experience_years = excluded.experience_years,
+            city = excluded.city,
+            service_area_limit = excluded.service_area_limit,
+            specializations = excluded.specializations
+        `, [
+          userId,
+          profile.workshopName,
+          profile.experienceYears,
+          profile.city,
+          profile.serviceAreaLimit,
+          profile.specializations,
+          now
+        ]);
+      } else {
+        execute('DELETE FROM technician_profiles WHERE user_id = ?', [userId]);
+      }
+
+      execute('DELETE FROM email_verification_codes WHERE user_id = ?', [userId]);
+      execute('DELETE FROM phone_verification_codes WHERE user_id = ?', [userId]);
       execute(`
-        INSERT INTO email_verification_codes (user_id, code_hash, expires_at, attempts, sent_at)
+        INSERT INTO ${verificationTable} (user_id, code_hash, expires_at, attempts, sent_at)
         VALUES (?, ?, ?, 0, ?)
-        ON CONFLICT(user_id) DO UPDATE SET
-          code_hash = excluded.code_hash,
-          expires_at = excluded.expires_at,
-          attempts = 0,
-          sent_at = excluded.sent_at
       `, [userId, hashVerificationCode(code), now + VERIFICATION_DURATION_MS, now]);
     };
 
@@ -489,49 +669,59 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
     }
 
     try {
-      await sendVerificationEmail(input.email, code, from);
+      if (input.verificationChannel === 'email') {
+        await sendVerificationEmail(input.email, code, emailFrom);
+      } else {
+        await sendSms(input.phoneE164, code);
+      }
     } catch (error) {
       await execute('DELETE FROM email_verification_codes WHERE user_id = ?', [userId]);
-      console.error('Verification email delivery failed:', error.code || error.message);
-      throw new AuthError(503, 'We could not send the verification email. Check the SMTP configuration and try again.');
+      await execute('DELETE FROM phone_verification_codes WHERE user_id = ?', [userId]);
+      console.error(`${input.verificationChannel} verification delivery failed:`, error.code || error.message);
+      if (error instanceof AuthError) throw error;
+      throw new AuthError(503, `We could not send the verification code by ${input.verificationChannel}. Check the provider settings and try again.`);
     }
 
     sendJson(res, 202, {
-      message: 'Verification code sent. Check your email and enter the code to finish creating your account.',
+      message: `Verification code sent by ${input.verificationChannel}. Enter it to finish creating your account.`,
       email: input.email,
+      verificationChannel: input.verificationChannel,
       expiresInSeconds: Math.floor(VERIFICATION_DURATION_MS / 1000)
     });
   }
 
-  async function verifyEmail(req, res) {
+  async function verifyRegistration(req, res, forcedChannel = null) {
     rateLimit(req, 'verify', 10, 15 * 60 * 1000);
     const body = await readJson(req);
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const code = typeof body.code === 'string' ? body.code.trim() : '';
-    if (!isValidEmail(email) || !isValidCode(code)) {
-      throw new AuthError(400, 'Enter a valid email address and six-digit verification code.');
+    const channel = forcedChannel || (typeof body.verificationChannel === 'string'
+      ? body.verificationChannel.trim().toLowerCase()
+      : 'email');
+    if (!isValidEmail(email) || !isValidCode(code) || !['email', 'phone'].includes(channel)) {
+      throw new AuthError(400, 'Enter a valid email address, verification channel, and six-digit code.');
     }
 
-    const user = await first('SELECT * FROM users WHERE email = ? AND email_verified = 0', [email]);
-    const verification = user && await first(`
-      SELECT * FROM email_verification_codes WHERE user_id = ?
-    `, [user.id]);
+    const user = await first('SELECT * FROM users WHERE email = ? AND registration_verified = 0', [email]);
+    const verificationTable = channel === 'email' ? 'email_verification_codes' : 'phone_verification_codes';
+    const verification = user && user.verification_channel === channel && await first(
+      `SELECT * FROM ${verificationTable} WHERE user_id = ?`,
+      [user.id]
+    );
 
     if (!user || !verification) throw new AuthError(400, 'The verification code is invalid or expired.');
     if (verification.expires_at <= Date.now()) {
-      await execute('DELETE FROM email_verification_codes WHERE user_id = ?', [user.id]);
+      await execute(`DELETE FROM ${verificationTable} WHERE user_id = ?`, [user.id]);
       throw new AuthError(400, 'The verification code is invalid or expired. Request a new code.');
     }
     if (verification.attempts >= MAX_VERIFICATION_ATTEMPTS) {
-      await execute('DELETE FROM email_verification_codes WHERE user_id = ?', [user.id]);
+      await execute(`DELETE FROM ${verificationTable} WHERE user_id = ?`, [user.id]);
       throw new AuthError(429, 'Too many incorrect codes. Request a new verification code.');
     }
 
     const candidateHash = hashVerificationCode(code);
     if (!safeEqualHex(candidateHash, verification.code_hash)) {
-      await execute(`
-        UPDATE email_verification_codes SET attempts = attempts + 1 WHERE user_id = ?
-      `, [user.id]);
+      await execute(`UPDATE ${verificationTable} SET attempts = attempts + 1 WHERE user_id = ?`, [user.id]);
       throw new AuthError(400, 'The verification code is invalid or expired.');
     }
 
@@ -541,13 +731,25 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
       const regId = isTechnician
         ? (current.registration_id || generateRegistrationId(current.role))
         : null;
-      execute('UPDATE users SET email_verified = 1, registration_id = ? WHERE id = ?', [regId, user.id]);
+      execute(`
+        UPDATE users SET
+          email_verified = CASE WHEN ? = 'email' THEN 1 ELSE email_verified END,
+          phone_verified = CASE WHEN ? = 'phone' THEN 1 ELSE phone_verified END,
+          registration_verified = 1,
+          registration_id = ?
+        WHERE id = ?
+      `, [channel, channel, regId, user.id]);
       execute('DELETE FROM email_verification_codes WHERE user_id = ?', [user.id]);
+      execute('DELETE FROM phone_verification_codes WHERE user_id = ?', [user.id]);
       return first('SELECT * FROM users WHERE id = ?', [user.id]);
     });
 
     createSession(user.id, res);
     sendJson(res, 200, { user: safeUser(verifiedUser), registrationId: verifiedUser.registration_id });
+  }
+
+  async function verifyEmail(req, res) {
+    await verifyRegistration(req, res, 'email');
   }
 
   async function login(req, res) {
@@ -574,12 +776,12 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
     if (isRegId) {
       user = await first(`
         SELECT * FROM users
-        WHERE UPPER(registration_id) = UPPER(?) AND email_verified = 1
+        WHERE UPPER(registration_id) = UPPER(?) AND registration_verified = 1
       `, [identifier]);
     } else if (isEmail) {
       user = await first(`
         SELECT * FROM users
-        WHERE email = ? AND email_verified = 1
+        WHERE email = ? AND registration_verified = 1
       `, [normalizedIdentifier]);
     } else {
       user = await first(`
@@ -588,7 +790,7 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
           phone = ?
           OR UPPER(registration_id) = UPPER(?)
           OR LOWER(username) = LOWER(?)
-        ) AND email_verified = 1
+        ) AND registration_verified = 1
       `, [normalizedIdentifier, identifier, identifier.toLowerCase()]);
     }
 
@@ -624,9 +826,17 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
       throw new AuthError(400, 'Enter a valid email address.');
     }
 
-    const { from } = getSmtpTransport();
-    const user = await first('SELECT * FROM users WHERE email = ? AND email_verified = 1', [email]);
+    const user = await first('SELECT * FROM users WHERE email = ? AND registration_verified = 1', [email]);
     if (user) {
+      const channel = user.verification_channel || 'email';
+      const channelVerified = channel === 'phone' ? user.phone_verified === 1 : user.email_verified === 1;
+      if (!channelVerified) {
+        sendJson(res, 202, {
+          message: 'If a verified account exists for this email, a password reset code has been sent.'
+        });
+        return;
+      }
+
       const previousCode = await first(`
         SELECT sent_at FROM password_reset_codes WHERE user_id = ?
       `, [user.id]);
@@ -640,21 +850,27 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
       const code = String(randomInt(100000, 1000000));
       const now = Date.now();
       await execute(`
-        INSERT INTO password_reset_codes (user_id, code_hash, expires_at, attempts, sent_at)
-        VALUES (?, ?, ?, 0, ?)
+        INSERT INTO password_reset_codes (user_id, code_hash, channel, expires_at, attempts, sent_at)
+        VALUES (?, ?, ?, ?, 0, ?)
         ON CONFLICT(user_id) DO UPDATE SET
           code_hash = excluded.code_hash,
+          channel = excluded.channel,
           expires_at = excluded.expires_at,
           attempts = 0,
           sent_at = excluded.sent_at
-      `, [user.id, hashVerificationCode(code), now + VERIFICATION_DURATION_MS, now]);
+      `, [user.id, hashVerificationCode(code), channel, now + VERIFICATION_DURATION_MS, now]);
 
       try {
-        await sendPasswordResetEmail(email, code, from);
+        if (channel === 'phone') {
+          await sendSms(`+${user.phone}`, code, 'password reset');
+        } else {
+          await sendPasswordResetEmail(email, code, getSmtpTransport().from);
+        }
       } catch (error) {
         await execute('DELETE FROM password_reset_codes WHERE user_id = ?', [user.id]);
-        console.error('Password reset email delivery failed:', error.code || error.message);
-        throw new AuthError(503, 'We could not send the password reset email. Check the SMTP configuration and try again.');
+        console.error(`Password reset ${channel} delivery failed:`, error.code || error.message);
+        if (error instanceof AuthError) throw error;
+        throw new AuthError(503, `We could not send the password reset code by ${channel}. Check the provider settings and try again.`);
       }
     }
 
@@ -677,12 +893,14 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
       throw new AuthError(400, 'Password must be between 12 and 128 characters.');
     }
 
-    const user = await first('SELECT * FROM users WHERE email = ? AND email_verified = 1', [email]);
+    const user = await first('SELECT * FROM users WHERE email = ? AND registration_verified = 1', [email]);
     const reset = user && await first(`
       SELECT * FROM password_reset_codes WHERE user_id = ?
     `, [user.id]);
 
-    if (!user || !reset) throw new AuthError(400, 'The reset code is invalid or expired.');
+    if (!user || !reset || reset.channel !== user.verification_channel) {
+      throw new AuthError(400, 'The reset code is invalid or expired.');
+    }
     if (reset.expires_at <= Date.now()) {
       await execute('DELETE FROM password_reset_codes WHERE user_id = ?', [user.id]);
       throw new AuthError(400, 'The reset code is invalid or expired. Request a new code.');
@@ -724,7 +942,7 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
     const toRadians = degrees => degrees * Math.PI / 180;
     const nearby = database.prepare(`
       SELECT id, full_name, role, latitude, longitude FROM users
-      WHERE role = ? AND email_verified = 1 AND latitude IS NOT NULL AND longitude IS NOT NULL
+      WHERE role = ? AND registration_verified = 1 AND latitude IS NOT NULL AND longitude IS NOT NULL
     `).all(role);
     const technicians = nearby.map(technician => {
       const latitudeDelta = toRadians(technician.latitude - latitude);
@@ -769,6 +987,7 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
 
     const postRoutes = new Set([
       '/api/auth/register',
+      '/api/auth/verify-registration',
       '/api/auth/verify-email',
       '/api/auth/login',
       '/api/auth/logout',
@@ -793,6 +1012,7 @@ function createAuthService({ createTransport = nodemailer.createTransport } = {}
 
     const routeHandlers = {
       '/api/auth/register': register,
+      '/api/auth/verify-registration': (request, response) => verifyRegistration(request, response),
       '/api/auth/verify-email': verifyEmail,
       '/api/auth/login': login,
       '/api/auth/logout': logout,

@@ -4,6 +4,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const Database = require('better-sqlite3');
 const { AuthError, createAuthService } = require('./auth');
 
 test('authentication registration, verification, sessions, and password reset', async () => {
@@ -17,6 +18,10 @@ test('authentication registration, verification, sessions, and password reset', 
     SMTP_USER: process.env.SMTP_USER,
     SMTP_PASSWORD: process.env.SMTP_PASSWORD,
     SMTP_FROM: process.env.SMTP_FROM,
+    TWILIO_ACCOUNT_SID: process.env.TWILIO_ACCOUNT_SID,
+    TWILIO_AUTH_TOKEN: process.env.TWILIO_AUTH_TOKEN,
+    TWILIO_FROM: process.env.TWILIO_FROM,
+    TWILIO_MESSAGING_SERVICE_SID: process.env.TWILIO_MESSAGING_SERVICE_SID,
     NODE_ENV: process.env.NODE_ENV
   };
 
@@ -28,13 +33,50 @@ test('authentication registration, verification, sessions, and password reset', 
   delete process.env.SMTP_USER;
   delete process.env.SMTP_PASSWORD;
   delete process.env.SMTP_FROM;
+  delete process.env.TWILIO_ACCOUNT_SID;
+  delete process.env.TWILIO_AUTH_TOKEN;
+  delete process.env.TWILIO_FROM;
+  delete process.env.TWILIO_MESSAGING_SERVICE_SID;
   process.env.NODE_ENV = 'test';
 
+  const legacyDatabase = new Database(process.env.VME_DB_PATH);
+  legacyDatabase.exec(`
+    CREATE TABLE users (
+      id TEXT PRIMARY KEY,
+      registration_id TEXT UNIQUE,
+      full_name TEXT NOT NULL,
+      username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+      email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+      phone TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      password_salt TEXT NOT NULL,
+      role TEXT NOT NULL,
+      latitude REAL,
+      longitude REAL,
+      email_verified INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE password_reset_codes (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      code_hash TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      sent_at INTEGER NOT NULL
+    );
+  `);
+  legacyDatabase.prepare(`
+    INSERT INTO users (id, full_name, username, email, phone, password_hash, password_salt, role, email_verified, created_at)
+    VALUES ('legacy-user', 'Legacy User', 'legacy_user', 'legacy@example.test', '15550123456', ?, ?, 'customer', 1, ?)
+  `).run('a'.repeat(128), '0123456789abcdef0123456789abcdef', Date.now());
+  legacyDatabase.close();
+
   const sentEmails = [];
+  const sentSms = [];
   const auth = createAuthService({
     createTransport: () => ({
       sendMail: async message => sentEmails.push(message)
-    })
+    }),
+    sendSms: async (to, code) => sentSms.push({ to, code })
   });
   const server = http.createServer((req, res) => {
     auth.handle(req, res).catch(error => {
@@ -112,6 +154,18 @@ test('authentication registration, verification, sessions, and password reset', 
     });
     assert.equal(registration.response.status, 202);
     assert.equal(sentEmails.length, 1);
+    assert.equal(sentSms.length, 0);
+    const repeatedRegistration = await request('/api/auth/register', {
+      name: 'Test User',
+      username: 'test_user',
+      email: 'user@example.test',
+      phone: '+1 (415) 555-0133',
+      password: 'correct horse battery staple',
+      role: 'customer'
+    });
+    assert.equal(repeatedRegistration.response.status, 202);
+    assert.match(repeatedRegistration.body.message, /sent recently/i);
+    assert.equal(sentEmails.length, 1);
     const emailCode = sentEmails[0].text.match(/\b\d{6}\b/)[0];
 
     const invalidCode = await request('/api/auth/verify-email', {
@@ -142,7 +196,12 @@ test('authentication registration, verification, sessions, and password reset', 
       password: 'correct horse battery staple',
       role: 'mechanic',
       latitude: 12.9716,
-      longitude: 77.5946
+      longitude: 77.5946,
+      workshopName: 'Nearby Garage',
+      experienceYears: 8,
+      city: 'Bengaluru',
+      serviceAreaLimit: '15 km radius',
+      specializations: 'Bikes, EV'
     });
     assert.equal(mechanicRegistration.response.status, 202);
     const mechanicCode = sentEmails[1].text.match(/\b\d{6}\b/)[0];
@@ -153,6 +212,82 @@ test('authentication registration, verification, sessions, and password reset', 
     assert.equal(verifiedMechanic.response.status, 200);
     const mechanicCookie = verifiedMechanic.response.headers.get('set-cookie').split(';')[0];
     assert.match(verifiedMechanic.body.user.registrationId, /^VME-MECH-\d+$/);
+
+    const electricianRegistration = await request('/api/auth/register', {
+      name: 'Nearby Electrician',
+      username: 'nearby_electrician',
+      email: 'electrician@example.test',
+      phone: '+1 (415) 555-0135',
+      password: 'correct horse battery staple',
+      role: 'electrician',
+      latitude: 12.9782,
+      longitude: 77.6021,
+      verificationChannel: 'phone',
+      workshopName: 'Nearby EV Electricals',
+      experienceYears: 6,
+      city: 'Bengaluru',
+      serviceAreaLimit: '20 km radius',
+      specializations: 'BMS diagnostics'
+    });
+    assert.equal(electricianRegistration.response.status, 202);
+    assert.equal(sentSms.length, 1);
+    assert.equal(sentSms[0].to, '+14155550135');
+    const invalidPhoneCode = await request('/api/auth/verify-registration', {
+      email: 'electrician@example.test',
+      verificationChannel: 'phone',
+      code: '000000'
+    });
+    assert.equal(invalidPhoneCode.response.status, 400);
+    const verifiedElectrician = await request('/api/auth/verify-registration', {
+      email: 'electrician@example.test',
+      verificationChannel: 'phone',
+      code: sentSms[0].code
+    });
+    assert.equal(verifiedElectrician.response.status, 200);
+    assert.match(verifiedElectrician.body.user.registrationId, /^VME-ELEC-\d+$/);
+
+    const database = new Database(process.env.VME_DB_PATH);
+    try {
+      const mechanic = database.prepare(`
+        SELECT users.latitude, users.longitude, technician_profiles.*
+        FROM users JOIN technician_profiles ON technician_profiles.user_id = users.id
+        WHERE users.email = ?
+      `).get('mechanic@example.test');
+      assert.equal(mechanic.latitude, 12.9716);
+      assert.equal(mechanic.longitude, 77.5946);
+      assert.equal(mechanic.workshop_name, 'Nearby Garage');
+      assert.equal(mechanic.experience_years, 8);
+      assert.equal(mechanic.city, 'Bengaluru');
+      assert.equal(mechanic.service_area_limit, '15 km radius');
+      assert.equal(mechanic.specializations, 'Bikes, EV');
+
+      const electrician = database.prepare(`
+        SELECT users.latitude, users.longitude, users.email_verified, users.phone_verified,
+          users.registration_verified, technician_profiles.*
+        FROM users JOIN technician_profiles ON technician_profiles.user_id = users.id
+        WHERE users.email = ?
+      `).get('electrician@example.test');
+      assert.equal(electrician.latitude, 12.9782);
+      assert.equal(electrician.longitude, 77.6021);
+      assert.equal(electrician.email_verified, 0);
+      assert.equal(electrician.phone_verified, 1);
+      assert.equal(electrician.registration_verified, 1);
+      assert.equal(electrician.workshop_name, 'Nearby EV Electricals');
+      assert.equal(electrician.specializations, 'BMS diagnostics');
+
+      const migratedUser = database.prepare(`
+        SELECT email_verified, phone_verified, registration_verified FROM users WHERE id = 'legacy-user'
+      `).get();
+      assert.deepEqual(migratedUser, {
+        email_verified: 1,
+        phone_verified: 0,
+        registration_verified: 1
+      });
+      assert.equal(database.prepare('PRAGMA table_info(password_reset_codes)').all()
+        .some(column => column.name === 'channel'), true);
+    } finally {
+      database.close();
+    }
 
     const nearbyMechanics = await request('/api/technicians?role=mechanic&lat=12.9716&lng=77.5946', undefined, {
       method: 'GET',
@@ -165,6 +300,15 @@ test('authentication registration, verification, sessions, and password reset', 
     assert.equal('email' in nearbyMechanics.body.technicians[0], false);
     assert.equal('phone' in nearbyMechanics.body.technicians[0], false);
 
+    const nearbyElectricians = await request('/api/technicians?role=electrician&lat=12.9782&lng=77.6021', undefined, {
+      method: 'GET',
+      cookie: initialCookie
+    });
+    assert.equal(nearbyElectricians.response.status, 200);
+    assert.equal(nearbyElectricians.body.technicians.length, 1);
+    assert.equal(nearbyElectricians.body.technicians[0].name, 'Nearby Electrician');
+    assert.equal(nearbyElectricians.body.technicians[0].distanceKm, 0);
+
     const technicianDirectory = await request('/api/technicians?role=mechanic&lat=12.9716&lng=77.5946', undefined, {
       method: 'GET',
       cookie: mechanicCookie
@@ -175,7 +319,7 @@ test('authentication registration, verification, sessions, and password reset', 
       name: 'Third User',
       username: 'third_user',
       email: 'third@example.test',
-      phone: '14155550133',
+      phone: '+1 415 555 0133',
       password: 'correct horse battery staple',
       role: 'electrician',
       latitude: 12.9716,
@@ -235,6 +379,25 @@ test('authentication registration, verification, sessions, and password reset', 
       password: 'a brand new secure passphrase'
     });
     assert.equal(reset.response.status, 200);
+
+    const phoneResetRequested = await request('/api/auth/password-reset/request', {
+      email: 'electrician@example.test'
+    });
+    assert.equal(phoneResetRequested.response.status, 202);
+    assert.equal(sentSms.length, 2);
+    assert.equal(sentSms[1].to, '+14155550135');
+    const phoneReset = await request('/api/auth/password-reset/complete', {
+      email: 'electrician@example.test',
+      code: sentSms[1].code,
+      password: 'electrician reset passphrase'
+    });
+    assert.equal(phoneReset.response.status, 200);
+    const electricianLogin = await request('/api/auth/login', {
+      emailOrPhone: '+1 (415) 555-0135',
+      password: 'electrician reset passphrase',
+      role: 'electrician'
+    });
+    assert.equal(electricianLogin.response.status, 200);
 
     const invalidatedSession = await request('/api/auth/me', undefined, { method: 'GET', cookie: loginCookie });
     assert.equal(invalidatedSession.response.status, 401);
