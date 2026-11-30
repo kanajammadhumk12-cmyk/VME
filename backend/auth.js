@@ -253,7 +253,7 @@ async function sendTwilioSms(to, code, purpose = 'verification') {
     {
       method: 'POST',
       headers: {
-        Authorization: `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString('base64')}`,
+        Authorization: `Basic ${Buffer.from([accountSid, authToken].join(':')).toString('base64')}`,
         'Content-Type': 'application/x-www-form-urlencoded'
       },
       body: parameters,
@@ -264,12 +264,12 @@ async function sendTwilioSms(to, code, purpose = 'verification') {
   if (!response.ok) throw new Error(`Twilio rejected the SMS request (HTTP ${response.status}).`);
 }
 
-function createAuthService({
-  createTransport = nodemailer.createTransport,
-  sendSms = sendTwilioSms
-} = {}) {
-  const databasePath = process.env.VME_DB_PATH || path.join(__dirname, 'data', 'vme.sqlite');
-  fs.mkdirSync(path.dirname(databasePath), { recursive: true });
+const PREFIX_BY_ROLE = {
+  mechanic: 'VME-MECH',
+  electrician: 'VME-ELEC'
+};
+
+function getAuthSecret(databasePath) {
   let secret = process.env.AUTH_SECRET;
   if (!secret) {
     const secretPath = path.join(path.dirname(databasePath), '.auth-secret');
@@ -280,9 +280,63 @@ function createAuthService({
     }
     secret = fs.readFileSync(secretPath, 'utf8').trim();
   }
-  if (secret.length < 32) {
-    throw new Error('AUTH_SECRET must be at least 32 characters long.');
+  if (secret.length < 32) throw new Error('AUTH_SECRET must be at least 32 characters long.');
+  return secret;
+}
+
+function generateRegistrationId(database, role) {
+  const prefix = PREFIX_BY_ROLE[role];
+  if (!prefix) return null;
+
+  const findUser = database.prepare('SELECT id FROM users WHERE registration_id = ?');
+  for (let i = 0; i < 200; i++) {
+    const candidate = `${prefix}-${randomInt(1000, 10000)}`;
+    if (!findUser.get(candidate)) return candidate;
   }
+  return `${prefix}-${Date.now().toString().slice(-6)}`;
+}
+
+function addMissingColumns(database, tableName, columnDefinitions) {
+  const columns = new Set(database.prepare(`PRAGMA table_info(${tableName})`).all().map(column => column.name));
+  for (const [name, definition] of Object.entries(columnDefinitions)) {
+    if (!columns.has(name)) database.exec(`ALTER TABLE ${tableName} ADD COLUMN ${name} ${definition}`);
+  }
+}
+
+function assignMissingRegistrationIds(database) {
+  const technicians = database.prepare(
+    "SELECT id, role FROM users WHERE registration_id IS NULL AND role IN ('mechanic', 'electrician')"
+  ).all();
+  const update = database.prepare('UPDATE users SET registration_id = ? WHERE id = ?');
+  for (const user of technicians) {
+    update.run(generateRegistrationId(database, user.role), user.id);
+  }
+}
+
+function migrateAuthDatabase(database) {
+  addMissingColumns(database, 'users', {
+    latitude: 'REAL',
+    longitude: 'REAL',
+    registration_id: 'TEXT',
+    phone_verified: 'INTEGER NOT NULL DEFAULT 0',
+    registration_verified: 'INTEGER NOT NULL DEFAULT 0',
+    verification_channel: "TEXT NOT NULL DEFAULT 'email'"
+  });
+  database.exec('UPDATE users SET registration_verified = 1 WHERE email_verified = 1 AND registration_verified = 0');
+  addMissingColumns(database, 'password_reset_codes', {
+    channel: "TEXT NOT NULL DEFAULT 'email'"
+  });
+  database.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_registration_id_idx ON users(registration_id)');
+  assignMissingRegistrationIds(database);
+}
+
+function createAuthService({
+  createTransport = nodemailer.createTransport,
+  sendSms = sendTwilioSms
+} = {}) {
+  const databasePath = process.env.VME_DB_PATH || path.join(__dirname, 'data', 'vme.sqlite');
+  fs.mkdirSync(path.dirname(databasePath), { recursive: true });
+  const secret = getAuthSecret(databasePath);
 
   const database = new Database(databasePath);
   database.pragma('journal_mode = WAL');
@@ -354,21 +408,7 @@ function createAuthService({
     CREATE INDEX IF NOT EXISTS phone_verification_codes_expires_at_idx ON phone_verification_codes(expires_at);
   `);
 
-  const userColumns = new Set(database.prepare('PRAGMA table_info(users)').all().map(column => column.name));
-  if (!userColumns.has('latitude')) database.exec('ALTER TABLE users ADD COLUMN latitude REAL');
-  if (!userColumns.has('longitude')) database.exec('ALTER TABLE users ADD COLUMN longitude REAL');
-  if (!userColumns.has('registration_id')) database.exec('ALTER TABLE users ADD COLUMN registration_id TEXT');
-  if (!userColumns.has('phone_verified')) database.exec('ALTER TABLE users ADD COLUMN phone_verified INTEGER NOT NULL DEFAULT 0');
-  if (!userColumns.has('registration_verified')) database.exec('ALTER TABLE users ADD COLUMN registration_verified INTEGER NOT NULL DEFAULT 0');
-  if (!userColumns.has('verification_channel')) {
-    database.exec("ALTER TABLE users ADD COLUMN verification_channel TEXT NOT NULL DEFAULT 'email'");
-  }
-  database.exec('UPDATE users SET registration_verified = 1 WHERE email_verified = 1 AND registration_verified = 0');
-  const resetColumns = new Set(database.prepare('PRAGMA table_info(password_reset_codes)').all().map(column => column.name));
-  if (!resetColumns.has('channel')) {
-    database.exec("ALTER TABLE password_reset_codes ADD COLUMN channel TEXT NOT NULL DEFAULT 'email'");
-  }
-  database.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_registration_id_idx ON users(registration_id)');
+  migrateAuthDatabase(database);
 
   function execute(sql, parameters = []) {
     return database.prepare(sql).run(...parameters);
@@ -380,34 +420,6 @@ function createAuthService({
 
   function transaction(work) {
     return database.transaction(work)();
-  }
-
-  const PREFIX_BY_ROLE = {
-    mechanic: 'VME-MECH',
-    electrician: 'VME-ELEC'
-  };
-
-  function generateRegistrationId(role) {
-    const prefix = PREFIX_BY_ROLE[role];
-    if (!prefix) return null;
-
-    for (let i = 0; i < 200; i++) {
-      const num = randomInt(1000, 10000);
-      const candidate = `${prefix}-${num}`;
-      const exists = first('SELECT id FROM users WHERE registration_id = ?', [candidate]);
-      if (!exists) return candidate;
-    }
-    return `${prefix}-${Date.now().toString().slice(-6)}`;
-  }
-
-  const techniciansWithoutRegId = database.prepare(
-    "SELECT id, role FROM users WHERE registration_id IS NULL AND role IN ('mechanic', 'electrician')"
-  ).all();
-  for (const u of techniciansWithoutRegId) {
-    const regId = generateRegistrationId(u.role);
-    if (regId) {
-      database.prepare('UPDATE users SET registration_id = ? WHERE id = ?').run(regId, u.id);
-    }
   }
 
   const ready = Promise.resolve();
@@ -544,17 +556,10 @@ function createAuthService({
     });
   }
 
-  async function register(req, res) {
-    const body = await readJson(req);
-    const input = normalizeRegistration(body);
-    const emailFrom = input.verificationChannel === 'email' ? getSmtpTransport().from : null;
-    const verificationTable = input.verificationChannel === 'email'
-      ? 'email_verification_codes'
-      : 'phone_verification_codes';
+  async function getPendingRegistration(input, res) {
     const existing = await first(`
       SELECT * FROM users WHERE email = ? OR LOWER(username) = LOWER(?) OR phone = ?
     `, [input.email, input.username, input.phone]);
-
     if (existing?.registration_verified) {
       throw new AuthError(409, 'An account already exists with that email, username, or phone number.');
     }
@@ -568,20 +573,24 @@ function createAuthService({
           message: `A verification code was sent recently by ${previousChannel}. Check it or wait before requesting another.`,
           expiresInSeconds: Math.floor(VERIFICATION_DURATION_MS / 1000)
         });
-        return;
+        return null;
       }
     }
 
-    rateLimit(req, 'register', 5, 15 * 60 * 1000);
-    const { hash: passwordHash, salt: passwordSalt } = await hashPassword(input.password);
-    const now = Date.now();
-    const userId = existing?.id || randomBytes(16).toString('hex');
-    const isTechnician = input.role === 'mechanic' || input.role === 'electrician';
-    const registrationId = isTechnician
-      ? (existing?.registration_id || generateRegistrationId(input.role))
-      : null;
-    const code = String(randomInt(100000, 1000000));
+    return { existing };
+  }
 
+  function persistPendingRegistration({
+    existing,
+    input,
+    passwordHash,
+    passwordSalt,
+    userId,
+    registrationId,
+    code,
+    now,
+    verificationTable
+  }) {
     const savePendingRegistration = () => {
       if (existing) {
         execute(`
@@ -660,14 +669,16 @@ function createAuthService({
     };
 
     try {
-      await transaction(savePendingRegistration);
+      transaction(savePendingRegistration);
     } catch (error) {
       if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
         throw new AuthError(409, 'An account already exists with that email, username, or phone number.');
       }
       throw error;
     }
+  }
 
+  async function deliverRegistrationCode(input, code, userId, emailFrom) {
     try {
       if (input.verificationChannel === 'email') {
         await sendVerificationEmail(input.email, code, emailFrom);
@@ -681,6 +692,41 @@ function createAuthService({
       if (error instanceof AuthError) throw error;
       throw new AuthError(503, `We could not send the verification code by ${input.verificationChannel}. Check the provider settings and try again.`);
     }
+  }
+
+  async function register(req, res) {
+    const body = await readJson(req);
+    const input = normalizeRegistration(body);
+    const emailFrom = input.verificationChannel === 'email' ? getSmtpTransport().from : null;
+    const verificationTable = input.verificationChannel === 'email'
+      ? 'email_verification_codes'
+      : 'phone_verification_codes';
+    const pending = await getPendingRegistration(input, res);
+    if (!pending) return;
+    const { existing } = pending;
+
+    rateLimit(req, 'register', 5, 15 * 60 * 1000);
+    const { hash: passwordHash, salt: passwordSalt } = await hashPassword(input.password);
+    const now = Date.now();
+    const userId = existing?.id || randomBytes(16).toString('hex');
+    const isTechnician = input.role === 'mechanic' || input.role === 'electrician';
+    const registrationId = isTechnician
+      ? (existing?.registration_id || generateRegistrationId(database, input.role))
+      : null;
+    const code = String(randomInt(100000, 1000000));
+
+    persistPendingRegistration({
+      existing,
+      input,
+      passwordHash,
+      passwordSalt,
+      userId,
+      registrationId,
+      code,
+      now,
+      verificationTable
+    });
+    await deliverRegistrationCode(input, code, userId, emailFrom);
 
     sendJson(res, 202, {
       message: `Verification code sent by ${input.verificationChannel}. Enter it to finish creating your account.`,
@@ -729,7 +775,7 @@ function createAuthService({
       const current = first('SELECT * FROM users WHERE id = ?', [user.id]);
       const isTechnician = current?.role === 'mechanic' || current?.role === 'electrician';
       const regId = isTechnician
-        ? (current.registration_id || generateRegistrationId(current.role))
+        ? (current.registration_id || generateRegistrationId(database, current.role))
         : null;
       execute(`
         UPDATE users SET
@@ -818,6 +864,43 @@ function createAuthService({
     sendJson(res, 200, { message: 'You have been signed out.' });
   }
 
+  async function sendPasswordResetForUser(user, email) {
+    const channel = user.verification_channel || 'email';
+    const channelVerified = channel === 'phone' ? user.phone_verified === 1 : user.email_verified === 1;
+    if (!channelVerified) return;
+
+    const previousCode = await first(`
+      SELECT sent_at FROM password_reset_codes WHERE user_id = ?
+    `, [user.id]);
+    if (previousCode && Date.now() - previousCode.sent_at < RESEND_DELAY_MS) return;
+
+    const code = String(randomInt(100000, 1000000));
+    const now = Date.now();
+    await execute(`
+      INSERT INTO password_reset_codes (user_id, code_hash, channel, expires_at, attempts, sent_at)
+      VALUES (?, ?, ?, ?, 0, ?)
+      ON CONFLICT(user_id) DO UPDATE SET
+        code_hash = excluded.code_hash,
+        channel = excluded.channel,
+        expires_at = excluded.expires_at,
+        attempts = 0,
+        sent_at = excluded.sent_at
+    `, [user.id, hashVerificationCode(code), channel, now + VERIFICATION_DURATION_MS, now]);
+
+    try {
+      if (channel === 'phone') {
+        await sendSms(`+${user.phone}`, code, 'password reset');
+      } else {
+        await sendPasswordResetEmail(email, code, getSmtpTransport().from);
+      }
+    } catch (error) {
+      await execute('DELETE FROM password_reset_codes WHERE user_id = ?', [user.id]);
+      console.error(`Password reset ${channel} delivery failed:`, error.code || error.message);
+      if (error instanceof AuthError) throw error;
+      throw new AuthError(503, `We could not send the password reset code by ${channel}. Check the provider settings and try again.`);
+    }
+  }
+
   async function requestPasswordReset(req, res) {
     rateLimit(req, 'password-reset-request', 5, 15 * 60 * 1000);
     const body = await readJson(req);
@@ -827,53 +910,7 @@ function createAuthService({
     }
 
     const user = await first('SELECT * FROM users WHERE email = ? AND registration_verified = 1', [email]);
-    if (user) {
-      const channel = user.verification_channel || 'email';
-      const channelVerified = channel === 'phone' ? user.phone_verified === 1 : user.email_verified === 1;
-      if (!channelVerified) {
-        sendJson(res, 202, {
-          message: 'If a verified account exists for this email, a password reset code has been sent.'
-        });
-        return;
-      }
-
-      const previousCode = await first(`
-        SELECT sent_at FROM password_reset_codes WHERE user_id = ?
-      `, [user.id]);
-      if (previousCode && Date.now() - previousCode.sent_at < RESEND_DELAY_MS) {
-        sendJson(res, 202, {
-          message: 'If a verified account exists for this email, a password reset code has been sent.'
-        });
-        return;
-      }
-
-      const code = String(randomInt(100000, 1000000));
-      const now = Date.now();
-      await execute(`
-        INSERT INTO password_reset_codes (user_id, code_hash, channel, expires_at, attempts, sent_at)
-        VALUES (?, ?, ?, ?, 0, ?)
-        ON CONFLICT(user_id) DO UPDATE SET
-          code_hash = excluded.code_hash,
-          channel = excluded.channel,
-          expires_at = excluded.expires_at,
-          attempts = 0,
-          sent_at = excluded.sent_at
-      `, [user.id, hashVerificationCode(code), channel, now + VERIFICATION_DURATION_MS, now]);
-
-      try {
-        if (channel === 'phone') {
-          await sendSms(`+${user.phone}`, code, 'password reset');
-        } else {
-          await sendPasswordResetEmail(email, code, getSmtpTransport().from);
-        }
-      } catch (error) {
-        await execute('DELETE FROM password_reset_codes WHERE user_id = ?', [user.id]);
-        console.error(`Password reset ${channel} delivery failed:`, error.code || error.message);
-        if (error instanceof AuthError) throw error;
-        throw new AuthError(503, `We could not send the password reset code by ${channel}. Check the provider settings and try again.`);
-      }
-    }
-
+    if (user) await sendPasswordResetForUser(user, email);
     sendJson(res, 202, {
       message: 'If a verified account exists for this email, a password reset code has been sent.'
     });
