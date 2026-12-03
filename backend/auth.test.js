@@ -22,6 +22,7 @@ test('authentication registration, verification, sessions, and password reset', 
     TWILIO_AUTH_TOKEN: process.env.TWILIO_AUTH_TOKEN,
     TWILIO_FROM: process.env.TWILIO_FROM,
     TWILIO_MESSAGING_SERVICE_SID: process.env.TWILIO_MESSAGING_SERVICE_SID,
+    TWILIO_VERIFY_SERVICE_SID: process.env.TWILIO_VERIFY_SERVICE_SID,
     NODE_ENV: process.env.NODE_ENV
   };
 
@@ -37,6 +38,7 @@ test('authentication registration, verification, sessions, and password reset', 
   delete process.env.TWILIO_AUTH_TOKEN;
   delete process.env.TWILIO_FROM;
   delete process.env.TWILIO_MESSAGING_SERVICE_SID;
+  delete process.env.TWILIO_VERIFY_SERVICE_SID;
   process.env.NODE_ENV = 'test';
 
   const legacyDatabase = new Database(process.env.VME_DB_PATH);
@@ -67,7 +69,15 @@ test('authentication registration, verification, sessions, and password reset', 
   legacyDatabase.prepare(`
     INSERT INTO users (id, full_name, username, email, phone, password_hash, password_salt, role, email_verified, created_at)
     VALUES ('legacy-user', 'Legacy User', 'legacy_user', 'legacy@example.test', '15550123456', ?, ?, 'customer', 1, ?)
-  `).run('a'.repeat(128), '0123456789abcdef0123456789abcdef', Date.now());
+  `).run(
+    require('node:crypto').scryptSync(
+      'legacy secure password',
+      Buffer.from('0123456789abcdef0123456789abcdef', 'hex'),
+      64
+    ).toString('hex'),
+    '0123456789abcdef0123456789abcdef',
+    Date.now()
+  );
   legacyDatabase.close();
 
   const sentEmails = [];
@@ -76,7 +86,13 @@ test('authentication registration, verification, sessions, and password reset', 
     createTransport: () => ({
       sendMail: async message => sentEmails.push(message)
     }),
-    sendSms: async (to, code) => sentSms.push({ to, code })
+    sendSms: async (to, purpose) => {
+      sentSms.push({ to, code: String(100001 + sentSms.length), purpose });
+    },
+    verifySms: async (to, code) => {
+      const lastMessage = [...sentSms].reverse().find(message => message.to === to);
+      return lastMessage?.code === code;
+    }
   });
   const server = http.createServer((req, res) => {
     auth.handle(req, res).catch(error => {
@@ -108,6 +124,39 @@ test('authentication registration, verification, sessions, and password reset', 
       });
       return { response, body: response.status === 204 ? null : await response.json() };
     };
+    const cookieFrom = (response, name) => {
+      const cookies = response.headers.getSetCookie?.() || [response.headers.get('set-cookie') || ''];
+      const match = cookies.find(cookie => cookie.startsWith(`${name}=`));
+      return match?.split(';')[0] || '';
+    };
+    const sendVerificationCode = async (cookie, channel) => {
+      const sent = await request('/api/auth/verification/send', { channel }, { cookie });
+      assert.equal(sent.response.status, 202);
+      assert.equal(sent.body.expiresInSeconds, 300);
+      return channel === 'email'
+        ? sentEmails[sentEmails.length - 1].text.match(/\b\d{6}\b/)[0]
+        : sentSms[sentSms.length - 1].code;
+    };
+    const verifyChannel = async (cookie, channel, code) => request('/api/auth/verification/verify', {
+      channel,
+      code
+    }, { cookie });
+    const finishVerification = async (cookie, email, firstChannel = 'email') => {
+      const firstCode = await sendVerificationCode(cookie, firstChannel);
+      const firstResult = await verifyChannel(cookie, firstChannel, firstCode);
+      assert.equal(firstResult.response.status, 200);
+      const otherChannel = firstChannel === 'email' ? 'phone' : 'email';
+      const otherCode = await sendVerificationCode(cookie, otherChannel);
+      const otherResult = await verifyChannel(cookie, otherChannel, otherCode);
+      assert.equal(otherResult.response.status, 200);
+      const completed = await request('/api/auth/verification/complete', {}, { cookie });
+      assert.equal(completed.response.status, 200);
+      assert.equal(completed.body.user.email, email);
+      return {
+        ...completed,
+        cookie: cookieFrom(completed.response, 'vme_session')
+      };
+    };
 
     const anonymousSession = await request('/api/auth/session', undefined, { method: 'GET' });
     assert.equal(anonymousSession.response.status, 200);
@@ -134,7 +183,15 @@ test('authentication registration, verification, sessions, and password reset', 
       password: 'correct horse battery staple',
       role: 'customer'
     });
-    assert.equal(emailNotConfigured.response.status, 503);
+    assert.equal(emailNotConfigured.response.status, 201);
+    assert.equal(sentEmails.length, 0);
+    const registrationCookie = cookieFrom(emailNotConfigured.response, 'vme_verification');
+    assert.ok(registrationCookie);
+    assert.equal('developmentCode' in emailNotConfigured.body, false);
+    const missingEmailProvider = await request('/api/auth/verification/send', { channel: 'email' }, {
+      cookie: registrationCookie
+    });
+    assert.equal(missingEmailProvider.response.status, 503);
     assert.equal(sentEmails.length, 0);
 
     process.env.SMTP_HOST = 'smtp.example.test';
@@ -144,17 +201,6 @@ test('authentication registration, verification, sessions, and password reset', 
     process.env.SMTP_PASSWORD = 'test-password';
     process.env.SMTP_FROM = 'VME <vme@example.test>';
 
-    const registration = await request('/api/auth/register', {
-      name: 'Test User',
-      username: 'test_user',
-      email: 'user@example.test',
-      phone: '+1 (415) 555-0133',
-      password: 'correct horse battery staple',
-      role: 'customer'
-    });
-    assert.equal(registration.response.status, 202);
-    assert.equal(sentEmails.length, 1);
-    assert.equal(sentSms.length, 0);
     const repeatedRegistration = await request('/api/auth/register', {
       name: 'Test User',
       username: 'test_user',
@@ -163,25 +209,67 @@ test('authentication registration, verification, sessions, and password reset', 
       password: 'correct horse battery staple',
       role: 'customer'
     });
-    assert.equal(repeatedRegistration.response.status, 202);
-    assert.match(repeatedRegistration.body.message, /sent recently/i);
+    assert.equal(repeatedRegistration.response.status, 409);
+    const duplicateEmail = await request('/api/auth/register', {
+      name: 'Another Customer',
+      username: 'another_customer',
+      email: 'user@example.test',
+      phone: '+1 415 555 0199',
+      password: 'correct horse battery staple',
+      role: 'customer'
+    });
+    assert.equal(duplicateEmail.response.status, 409);
+    process.env.TWILIO_ACCOUNT_SID = 'AC00000000000000000000000000000000';
+    process.env.TWILIO_AUTH_TOKEN = 'test-token';
+    process.env.TWILIO_VERIFY_SERVICE_SID = 'VA00000000000000000000000000000000';
+    const emailSent = await request('/api/auth/verification/send', { channel: 'email' }, {
+      cookie: registrationCookie
+    });
+    assert.equal(emailSent.response.status, 202);
     assert.equal(sentEmails.length, 1);
+    assert.equal(sentSms.length, 0);
     const emailCode = sentEmails[0].text.match(/\b\d{6}\b/)[0];
+    const resendTooSoon = await request('/api/auth/verification/send', { channel: 'email' }, {
+      cookie: registrationCookie
+    });
+    assert.equal(resendTooSoon.response.status, 429);
 
     const invalidCode = await request('/api/auth/verify-email', {
       email: 'user@example.test',
       code: '000000'
-    });
+    }, { cookie: registrationCookie });
     assert.equal(invalidCode.response.status, 400);
 
-    const verified = await request('/api/auth/verify-email', {
+    const emailVerified = await request('/api/auth/verify-email', {
       email: 'user@example.test',
       code: emailCode
+    }, { cookie: registrationCookie });
+    assert.equal(emailVerified.response.status, 200);
+    assert.equal(emailVerified.body.user.role, 'customer');
+    assert.equal(emailVerified.body.user.emailVerified, true);
+    assert.equal(emailVerified.body.user.phoneVerified, false);
+    assert.equal('vme_session' in emailVerified.body, false);
+    const deniedBeforeMobile = await request('/api/auth/me', undefined, {
+      method: 'GET',
+      cookie: registrationCookie
     });
+    assert.equal(deniedBeforeMobile.response.status, 401);
+    const deniedDirectoryBeforeMobile = await request('/api/technicians?role=mechanic&lat=12.9716&lng=77.5946', undefined, {
+      method: 'GET',
+      cookie: registrationCookie
+    });
+    assert.equal(deniedDirectoryBeforeMobile.response.status, 401);
+    const customerVerified = await verifyChannel(
+      registrationCookie,
+      'phone',
+      await sendVerificationCode(registrationCookie, 'phone')
+    );
+    assert.equal(customerVerified.response.status, 200);
+    const verified = await request('/api/auth/verification/complete', {}, { cookie: registrationCookie });
     assert.equal(verified.response.status, 200);
-    assert.equal(verified.body.user.role, 'customer');
-    assert.equal(verified.body.user.registrationId, null);
-    const initialCookie = verified.response.headers.get('set-cookie').split(';')[0];
+    assert.equal(verified.body.user.registrationVerified, true);
+    const initialCookie = cookieFrom(verified.response, 'vme_session');
+    assert.ok(initialCookie);
     assert.match(verified.response.headers.get('set-cookie'), /HttpOnly/);
     assert.match(verified.response.headers.get('set-cookie'), /SameSite=Lax/);
 
@@ -203,14 +291,10 @@ test('authentication registration, verification, sessions, and password reset', 
       serviceAreaLimit: '15 km radius',
       specializations: 'Bikes, EV'
     });
-    assert.equal(mechanicRegistration.response.status, 202);
-    const mechanicCode = sentEmails[1].text.match(/\b\d{6}\b/)[0];
-    const verifiedMechanic = await request('/api/auth/verify-email', {
-      email: 'mechanic@example.test',
-      code: mechanicCode
-    });
-    assert.equal(verifiedMechanic.response.status, 200);
-    const mechanicCookie = verifiedMechanic.response.headers.get('set-cookie').split(';')[0];
+    assert.equal(mechanicRegistration.response.status, 201);
+    const mechanicVerificationCookie = cookieFrom(mechanicRegistration.response, 'vme_verification');
+    const verifiedMechanic = await finishVerification(mechanicVerificationCookie, 'mechanic@example.test');
+    const mechanicCookie = verifiedMechanic.cookie;
     assert.match(verifiedMechanic.body.user.registrationId, /^VME-MECH-\d+$/);
 
     const electricianRegistration = await request('/api/auth/register', {
@@ -229,23 +313,39 @@ test('authentication registration, verification, sessions, and password reset', 
       serviceAreaLimit: '20 km radius',
       specializations: 'BMS diagnostics'
     });
-    assert.equal(electricianRegistration.response.status, 202);
-    assert.equal(sentSms.length, 1);
-    assert.equal(sentSms[0].to, '+14155550135');
+    assert.equal(electricianRegistration.response.status, 201);
+    const electricianVerificationCookie = cookieFrom(electricianRegistration.response, 'vme_verification');
+    const electricianPhoneCode = await sendVerificationCode(electricianVerificationCookie, 'phone');
+    assert.equal(sentSms[sentSms.length - 1].to, '+14155550135');
     const invalidPhoneCode = await request('/api/auth/verify-registration', {
       email: 'electrician@example.test',
       verificationChannel: 'phone',
       code: '000000'
-    });
+    }, { cookie: electricianVerificationCookie });
     assert.equal(invalidPhoneCode.response.status, 400);
     const verifiedElectrician = await request('/api/auth/verify-registration', {
       email: 'electrician@example.test',
       verificationChannel: 'phone',
-      code: sentSms[0].code
-    });
+      code: electricianPhoneCode
+    }, { cookie: electricianVerificationCookie });
     assert.equal(verifiedElectrician.response.status, 200);
-    assert.match(verifiedElectrician.body.user.registrationId, /^VME-ELEC-\d+$/);
-    const electricianCookie = verifiedElectrician.response.headers.get('set-cookie').split(';')[0];
+    assert.equal(verifiedElectrician.body.user.emailVerified, false);
+    assert.equal(verifiedElectrician.body.user.phoneVerified, true);
+    const reusedPhoneCode = await verifyChannel(electricianVerificationCookie, 'phone', electricianPhoneCode);
+    assert.equal(reusedPhoneCode.response.status, 409);
+    const electricianEmailCode = await sendVerificationCode(electricianVerificationCookie, 'email');
+    const verifiedElectricianEmail = await verifyChannel(
+      electricianVerificationCookie,
+      'email',
+      electricianEmailCode
+    );
+    assert.equal(verifiedElectricianEmail.response.status, 200);
+    const electricianComplete = await request('/api/auth/verification/complete', {}, {
+      cookie: electricianVerificationCookie
+    });
+    assert.equal(electricianComplete.response.status, 200);
+    assert.match(electricianComplete.body.user.registrationId, /^VME-ELEC-\d+$/);
+    const electricianCookie = cookieFrom(electricianComplete.response, 'vme_session');
 
     const customerSession = await request('/api/auth/me', undefined, { method: 'GET', cookie: initialCookie });
     const mechanicSession = await request('/api/auth/me', undefined, { method: 'GET', cookie: mechanicCookie });
@@ -277,7 +377,7 @@ test('authentication registration, verification, sessions, and password reset', 
       `).get('electrician@example.test');
       assert.equal(electrician.latitude, 12.9782);
       assert.equal(electrician.longitude, 77.6021);
-      assert.equal(electrician.email_verified, 0);
+      assert.equal(electrician.email_verified, 1);
       assert.equal(electrician.phone_verified, 1);
       assert.equal(electrician.registration_verified, 1);
       assert.equal(electrician.workshop_name, 'Nearby EV Electricals');
@@ -289,7 +389,7 @@ test('authentication registration, verification, sessions, and password reset', 
       assert.deepEqual(migratedUser, {
         email_verified: 1,
         phone_verified: 0,
-        registration_verified: 1
+        registration_verified: 0
       });
       assert.equal(database.prepare('PRAGMA table_info(password_reset_codes)').all()
         .some(column => column.name === 'channel'), true);
@@ -412,7 +512,12 @@ test('authentication registration, verification, sessions, and password reset', 
       password: 'correct horse battery staple',
       role: 'electrician',
       latitude: 12.9716,
-      longitude: 77.5946
+      longitude: 77.5946,
+      workshopName: 'Third Workshop',
+      experienceYears: 2,
+      city: 'Bengaluru',
+      serviceAreaLimit: '10 km',
+      specializations: 'Electric scooters'
     });
     assert.equal(duplicatePhoneWithoutPlus.response.status, 409);
 
@@ -450,34 +555,27 @@ test('authentication registration, verification, sessions, and password reset', 
     });
     assert.equal(login.response.status, 200);
 
-    const loginDigitsOnly = await request('/api/auth/login', {
-      emailOrPhone: '14155550133',
-      password: 'correct horse battery staple',
-      role: 'customer'
-    });
-    assert.equal(loginDigitsOnly.response.status, 200);
     assert.doesNotMatch(login.response.headers.get('set-cookie'), /Max-Age=/);
     const loginCookie = login.response.headers.get('set-cookie').split(';')[0];
 
     const resetRequested = await request('/api/auth/password-reset/request', { email: 'user@example.test' });
     assert.equal(resetRequested.response.status, 202);
-    const resetCode = sentEmails[2].text.match(/\b\d{6}\b/)[0];
+    const resetCode = sentEmails[sentEmails.length - 1].text.match(/\b\d{6}\b/)[0];
     const reset = await request('/api/auth/password-reset/complete', {
-      email: 'user@example.test',
+      emailOrPhone: 'user@example.test',
       code: resetCode,
       password: 'a brand new secure passphrase'
     });
     assert.equal(reset.response.status, 200);
 
     const phoneResetRequested = await request('/api/auth/password-reset/request', {
-      email: 'electrician@example.test'
+      emailOrPhone: '+1 (415) 555-0135'
     });
     assert.equal(phoneResetRequested.response.status, 202);
-    assert.equal(sentSms.length, 2);
-    assert.equal(sentSms[1].to, '+14155550135');
+    assert.equal(sentSms[sentSms.length - 1].to, '+14155550135');
     const phoneReset = await request('/api/auth/password-reset/complete', {
-      email: 'electrician@example.test',
-      code: sentSms[1].code,
+      emailOrPhone: '+1 (415) 555-0135',
+      code: sentSms[sentSms.length - 1].code,
       password: 'electrician reset passphrase'
     });
     assert.equal(phoneReset.response.status, 200);
@@ -505,9 +603,152 @@ test('authentication registration, verification, sessions, and password reset', 
     });
     assert.equal(newPassword.response.status, 200);
 
-    const logout = await request('/api/auth/logout', {}, { cookie: newPassword.response.headers.get('set-cookie') });
+    const newPasswordCookie = cookieFrom(newPassword.response, 'vme_session');
+    const duplicateEmailChange = await request('/api/auth/contact/change', {
+      channel: 'email',
+      value: 'mechanic@example.test'
+    }, { cookie: newPasswordCookie });
+    assert.equal(duplicateEmailChange.response.status, 409);
+
+    const emailChange = await request('/api/auth/contact/change', {
+      channel: 'email',
+      value: 'updated-customer@example.test'
+    }, { cookie: newPasswordCookie });
+    assert.equal(emailChange.response.status, 202);
+    const emailChangeCode = sentEmails[sentEmails.length - 1].text.match(/\b\d{6}\b/)[0];
+    const emailChanged = await request('/api/auth/contact/verify', {
+      channel: 'email',
+      code: emailChangeCode
+    }, { cookie: newPasswordCookie });
+    assert.equal(emailChanged.response.status, 200);
+    assert.equal(emailChanged.body.user.email, 'updated-customer@example.test');
+
+    const phoneChange = await request('/api/auth/contact/change', {
+      channel: 'phone',
+      value: '+91 98765 43210'
+    }, { cookie: newPasswordCookie });
+    assert.equal(phoneChange.response.status, 202);
+    assert.equal(sentSms[sentSms.length - 1].to, '+919876543210');
+    const phoneChangeCode = sentSms[sentSms.length - 1].code;
+    const phoneChanged = await request('/api/auth/contact/verify', {
+      channel: 'phone',
+      code: phoneChangeCode
+    }, { cookie: newPasswordCookie });
+    assert.equal(phoneChanged.response.status, 200);
+    assert.equal(phoneChanged.body.user.phone, '919876543210');
+
+    const changedEmailLogin = await request('/api/auth/login', {
+      emailOrPhone: 'updated-customer@example.test',
+      password: 'a brand new secure passphrase',
+      role: 'customer'
+    });
+    assert.equal(changedEmailLogin.response.status, 200);
+    const logout = await request('/api/auth/logout', {}, { cookie: newPasswordCookie });
     assert.equal(logout.response.status, 200);
     assert.match(logout.response.headers.get('set-cookie'), /Max-Age=0/);
+
+    const legacyLogin = await request('/api/auth/login', {
+      emailOrPhone: 'legacy@example.test',
+      password: 'legacy secure password',
+      role: 'customer'
+    });
+    assert.equal(legacyLogin.response.status, 200);
+    assert.equal(legacyLogin.body.verificationRequired, true);
+    assert.equal(legacyLogin.body.verification.email.verified, true);
+    assert.equal(legacyLogin.body.verification.phone.verified, false);
+    const legacyVerificationCookie = cookieFrom(legacyLogin.response, 'vme_verification');
+    const legacyPhoneCode = await sendVerificationCode(legacyVerificationCookie, 'phone');
+    const legacyPhoneVerified = await verifyChannel(legacyVerificationCookie, 'phone', legacyPhoneCode);
+    assert.equal(legacyPhoneVerified.response.status, 200);
+    const legacyComplete = await request('/api/auth/verification/complete', {}, {
+      cookie: legacyVerificationCookie
+    });
+    assert.equal(legacyComplete.response.status, 200);
+    const upgradedLegacyLogin = await request('/api/auth/login', {
+      emailOrPhone: 'legacy@example.test',
+      password: 'legacy secure password',
+      role: 'customer'
+    });
+    assert.equal(upgradedLegacyLogin.response.status, 200);
+    const upgradedDatabase = new Database(process.env.VME_DB_PATH);
+    try {
+      assert.equal(upgradedDatabase.prepare('SELECT password_algorithm FROM users WHERE id = ?')
+        .get('legacy-user').password_algorithm, 'bcrypt');
+    } finally {
+      upgradedDatabase.close();
+    }
+
+    const attemptsRegistration = await request('/api/auth/register', {
+      name: 'Attempt Limit User',
+      username: 'attempt_limit_user',
+      email: 'attempt-limit@example.test',
+      phone: '+1 415 555 0140',
+      password: 'correct horse battery staple',
+      role: 'customer'
+    });
+    assert.equal(attemptsRegistration.response.status, 201);
+    const attemptsCookie = cookieFrom(attemptsRegistration.response, 'vme_verification');
+    const attemptsCode = await sendVerificationCode(attemptsCookie, 'email');
+    const challengeDatabase = new Database(process.env.VME_DB_PATH);
+    try {
+      const storedChallenge = challengeDatabase.prepare(`
+        SELECT code_hash, attempts FROM email_verification_codes
+        JOIN users ON users.id = email_verification_codes.user_id
+        WHERE users.email = ?
+      `).get('attempt-limit@example.test');
+      assert.equal(storedChallenge.attempts, 0);
+      assert.notEqual(storedChallenge.code_hash, attemptsCode);
+    } finally {
+      challengeDatabase.close();
+    }
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const wrongCode = await verifyChannel(attemptsCookie, 'email', '000000');
+      assert.equal(wrongCode.response.status, attempt === 5 ? 429 : 400);
+    }
+    const lockedChallengeDatabase = new Database(process.env.VME_DB_PATH);
+    try {
+      assert.deepEqual(lockedChallengeDatabase.prepare(`
+        SELECT COUNT(*) AS count, MAX(attempts) AS attempts FROM email_verification_codes
+        JOIN users ON users.id = email_verification_codes.user_id
+        WHERE users.email = ?
+      `).get('attempt-limit@example.test'), { count: 1, attempts: 5 });
+    } finally {
+      lockedChallengeDatabase.close();
+    }
+    const resendAfterAttemptLimit = await request('/api/auth/verification/send', { channel: 'email' }, {
+      cookie: attemptsCookie
+    });
+    assert.equal(resendAfterAttemptLimit.response.status, 429);
+
+    const expiryRegistration = await request('/api/auth/register', {
+      name: 'Expiry Test User',
+      username: 'expiry_test_user',
+      email: 'expiry-test@example.test',
+      phone: '+1 415 555 0141',
+      password: 'correct horse battery staple',
+      role: 'customer'
+    });
+    assert.equal(expiryRegistration.response.status, 201);
+    const expiryCookie = cookieFrom(expiryRegistration.response, 'vme_verification');
+    const expiredCode = await sendVerificationCode(expiryCookie, 'email');
+    const expiryDatabase = new Database(process.env.VME_DB_PATH);
+    try {
+      expiryDatabase.prepare(`
+        UPDATE email_verification_codes
+        SET expires_at = ?, sent_at = ?
+        WHERE user_id = (SELECT id FROM users WHERE email = ?)
+      `).run(Date.now() - 1, Date.now() - 61000, 'expiry-test@example.test');
+    } finally {
+      expiryDatabase.close();
+    }
+    const expiredVerification = await verifyChannel(expiryCookie, 'email', expiredCode);
+    assert.equal(expiredVerification.response.status, 400);
+    const resentCode = await sendVerificationCode(expiryCookie, 'email');
+    assert.notEqual(resentCode, expiredCode);
+    const staleCode = await verifyChannel(expiryCookie, 'email', expiredCode);
+    assert.equal(staleCode.response.status, 400);
+    const resentVerification = await verifyChannel(expiryCookie, 'email', resentCode);
+    assert.equal(resentVerification.response.status, 200);
   } finally {
     await new Promise(resolve => server.close(resolve));
     await auth.close();

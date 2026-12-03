@@ -630,6 +630,44 @@
         </div>
 
         <div class="settings-grid">
+          <div class="settings-card account-contact-security">
+            <h3 class="settings-card-title"><img class="vme-icon-image" src="https://cdn.jsdelivr.net/npm/lucide-static@0.468.0/icons/shield-check.svg" alt="" aria-hidden="true"> <span>Verified Contact Details</span></h3>
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-title">Email</div>
+                <div class="setting-desc" id="securityEmailValue">Loading account details…</div>
+              </div>
+              <span class="verification-status" id="securityEmailStatus">—</span>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-title">Mobile</div>
+                <div class="setting-desc" id="securityPhoneValue">Loading account details…</div>
+              </div>
+              <span class="verification-status" id="securityPhoneStatus">—</span>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="securityContactChannel">Update contact method</label>
+              <select class="form-select" id="securityContactChannel">
+                <option value="email">Email address</option>
+                <option value="phone">Mobile number</option>
+              </select>
+            </div>
+            <div class="verification-edit-row">
+              <input class="form-input" id="securityContactValue" type="email" autocomplete="email" placeholder="New email address">
+              <button type="button" class="btn-secondary" onclick="requestContactChange()">Send verification code</button>
+            </div>
+            <div class="form-group" id="securityContactOtpArea" hidden>
+              <label class="form-label" for="securityContactOtpInput">Code sent to the new contact</label>
+              <div class="verification-edit-row">
+                <input class="form-input" id="securityContactOtpInput" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6-digit code">
+                <button type="button" class="btn-primary" onclick="verifyContactChange()">Verify updated contact</button>
+              </div>
+              <p class="verification-countdown" id="securityContactPending"></p>
+              <button type="button" class="btn-secondary" onclick="cancelContactChange()">Cancel contact change</button>
+            </div>
+          </div>
+
           <!-- 1. Location Privacy -->
           <div class="settings-card">
             <h3 class="settings-card-title"><img class="vme-icon-image" src="https://cdn.jsdelivr.net/npm/lucide-static@0.468.0/icons/map-pin.svg" alt="" aria-hidden="true"> <span>Location Privacy</span></h3>
@@ -1108,7 +1146,7 @@
             </div>
             <div class="form-group">
               <label class="form-label" for="regPhoneInput">Mobile Number:</label>
-              <input type="tel" class="form-input" id="regPhoneInput" placeholder="+91 98765 00000" pattern="\+[1-9][0-9 -]{7,20}" autocomplete="tel" required>
+              <input type="tel" class="form-input" id="regPhoneInput" placeholder="+91 98765 00000" pattern="\+[1-9][0-9 \-]{7,20}" autocomplete="tel" required>
             </div>
           </div>
           <div id="regPhoneFormatHint" style="font-size: 0.75rem; color: var(--text-secondary); margin-top: -0.5rem; margin-bottom: 1rem;">
@@ -1119,25 +1157,25 @@
           <div id="mechanicExtraFields" style="display: none;">
             <div class="form-group">
               <label class="form-label" for="mechanicWorkshopName">Workshop / Garage Name:</label>
-              <input type="text" class="form-input" id="mechanicWorkshopName" placeholder="e.g. Balaji Multi-Brand Garage">
+              <input type="text" class="form-input" id="mechanicWorkshopName" placeholder="e.g. Balaji Multi-Brand Garage" required>
             </div>
             <div class="auth-form-grid">
               <div class="form-group">
                 <label class="form-label" for="mechanicExperience">Experience (Years):</label>
-                <input type="number" class="form-input" id="mechanicExperience" placeholder="e.g. 8" value="8">
+                <input type="number" class="form-input" id="mechanicExperience" placeholder="e.g. 8" min="0" max="80" required>
               </div>
               <div class="form-group">
                 <label class="form-label" for="mechanicCity">City:</label>
-                <input type="text" class="form-input" id="mechanicCity" placeholder="e.g. Bengaluru" value="Bengaluru">
+                <input type="text" class="form-input" id="mechanicCity" placeholder="e.g. Bengaluru" required>
               </div>
             </div>
             <div class="form-group">
               <label class="form-label" for="mechanicServiceArea">Service Area Limit:</label>
-              <input type="text" class="form-input" id="mechanicServiceArea" placeholder="e.g. 15 km radius" value="15 km radius">
+              <input type="text" class="form-input" id="mechanicServiceArea" placeholder="e.g. 15 km radius" required>
             </div>
             <div class="form-group">
               <label class="form-label" for="mechanicSpecializations">Vehicle Specializations:</label>
-              <input type="text" class="form-input" id="mechanicSpecializations" placeholder="Bikes, Scooters, Cars, Commercial" value="Bikes, Scooters, Cars">
+              <input type="text" class="form-input" id="mechanicSpecializations" placeholder="Bikes, Scooters, Cars, Commercial" required>
             </div>
           </div>
 
@@ -1145,25 +1183,25 @@
           <div id="electricianExtraFields" style="display: none;">
             <div class="form-group">
               <label class="form-label" for="electricianWorkshopName">Workshop / Mobile Unit Name:</label>
-              <input type="text" class="form-input" id="electricianWorkshopName" placeholder="e.g. VoltDrive EV Electricals">
+              <input type="text" class="form-input" id="electricianWorkshopName" placeholder="e.g. VoltDrive EV Electricals" required>
             </div>
             <div class="auth-form-grid">
               <div class="form-group">
                 <label class="form-label" for="electricianExperience">Experience (Years):</label>
-                <input type="number" class="form-input" id="electricianExperience" placeholder="e.g. 6" value="6">
+                <input type="number" class="form-input" id="electricianExperience" placeholder="e.g. 6" min="0" max="80" required>
               </div>
               <div class="form-group">
                 <label class="form-label" for="electricianCity">City:</label>
-                <input type="text" class="form-input" id="electricianCity" placeholder="e.g. Bengaluru" value="Bengaluru">
+                <input type="text" class="form-input" id="electricianCity" placeholder="e.g. Bengaluru" required>
               </div>
             </div>
             <div class="form-group">
               <label class="form-label" for="electricianServiceArea">Service Area Limit:</label>
-              <input type="text" class="form-input" id="electricianServiceArea" placeholder="e.g. 20 km radius" value="20 km radius">
+              <input type="text" class="form-input" id="electricianServiceArea" placeholder="e.g. 20 km radius" required>
             </div>
             <div class="form-group">
               <label class="form-label" for="electricianSpecializations">Electrical & EV Specializations:</label>
-              <input type="text" class="form-input" id="electricianSpecializations" placeholder="BMS diagnostics, 12V Aux, High Voltage Harness, ECU" value="BMS diagnostics, High Voltage Harness, ECU">
+              <input type="text" class="form-input" id="electricianSpecializations" placeholder="BMS diagnostics, 12V Aux, High Voltage Harness, ECU" required>
             </div>
           </div>
 
@@ -1192,24 +1230,6 @@
             </div>
           </div>
 
-          <div class="form-group">
-            <label class="form-label" for="regVerificationChannel">Verify using:</label>
-            <select class="form-select" id="regVerificationChannel">
-              <option value="email">Email</option>
-              <option value="phone">Mobile number (SMS)</option>
-            </select>
-          </div>
-
-          <div class="form-group">
-            <label class="form-label" for="regOtpInput" id="regVerificationCodeLabel">Email Verification Code:</label>
-            <div style="display: flex; gap: 8px;">
-              <input type="text" class="form-input" id="regOtpInput" placeholder="Enter 6-digit code" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" autocomplete="one-time-code" required>
-              <button type="button" class="btn-secondary" id="sendRegistrationCodeButton" style="white-space: nowrap; padding: 10px 14px;" onclick="generateRegistrationOtp()">
-                Send Email Code
-              </button>
-            </div>
-          </div>
-
           <div style="font-size: 0.78rem; color: var(--text-secondary); margin-bottom: 1.25rem;">
             <label style="display: flex; align-items: flex-start; gap: 8px; cursor: pointer;">
               <input type="checkbox" checked required style="margin-top: 3px;">
@@ -1218,17 +1238,91 @@
           </div>
 
           <button type="submit" class="btn-primary" style="width: 100%;">
-            Complete Registration
+            Create Account
           </button>
         </form>
       </div>
 
+      <div id="verificationContainer" style="display: none;">
+        <div class="verification-heading">
+          <div class="verification-logo" aria-hidden="true">VME</div>
+          <div>
+            <h3>Verify your VME account</h3>
+            <p>Verify both contact methods to enter your role dashboard.</p>
+          </div>
+        </div>
+        <p class="verification-user-name" id="verificationUserName"></p>
+
+        <section class="verification-channel" aria-labelledby="emailVerificationTitle">
+          <div class="verification-channel-heading">
+            <div>
+              <h4 id="emailVerificationTitle">Email address</h4>
+              <p id="verificationEmailAddress"></p>
+            </div>
+            <span class="verification-status" id="emailVerificationStatus" role="status">Not verified</span>
+          </div>
+          <div class="verification-actions">
+            <button type="button" class="btn-secondary" id="sendEmailVerificationButton" onclick="sendAccountVerificationCode('email')">Verify Email</button>
+            <span class="verification-countdown" id="emailVerificationCountdown" aria-live="polite"></span>
+          </div>
+          <div class="verification-edit-row" id="emailCorrectionRow">
+            <input type="email" class="form-input" id="correctEmailInput" autocomplete="email" placeholder="Correct email address">
+            <button type="button" class="btn-secondary" onclick="correctPendingContact('email')">Update Email</button>
+          </div>
+          <div class="otp-challenge" id="emailOtpChallenge" hidden>
+            <label class="form-label">Enter the 6-digit email code</label>
+            <div class="otp-input-row" data-otp-channel="email" aria-label="Email verification code">
+              <input class="otp-digit" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" aria-label="Email code digit 1">
+              <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="Email code digit 2">
+              <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="Email code digit 3">
+              <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="Email code digit 4">
+              <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="Email code digit 5">
+              <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="Email code digit 6">
+            </div>
+            <button type="button" class="btn-primary" onclick="verifyAccountContact('email')">Confirm Email Code</button>
+          </div>
+        </section>
+
+        <section class="verification-channel" aria-labelledby="phoneVerificationTitle">
+          <div class="verification-channel-heading">
+            <div>
+              <h4 id="phoneVerificationTitle">Mobile number</h4>
+              <p id="verificationPhoneNumber"></p>
+            </div>
+            <span class="verification-status" id="phoneVerificationStatus" role="status">Not verified</span>
+          </div>
+          <div class="verification-actions">
+            <button type="button" class="btn-secondary" id="sendPhoneVerificationButton" onclick="sendAccountVerificationCode('phone')">Verify Mobile</button>
+            <span class="verification-countdown" id="phoneVerificationCountdown" aria-live="polite"></span>
+          </div>
+          <div class="verification-edit-row" id="phoneCorrectionRow">
+            <input type="tel" class="form-input" id="correctPhoneInput" autocomplete="tel" placeholder="+91 98765 43210">
+            <button type="button" class="btn-secondary" onclick="correctPendingContact('phone')">Update Mobile</button>
+          </div>
+          <div class="otp-challenge" id="phoneOtpChallenge" hidden>
+            <label class="form-label">Enter the 6-digit SMS code</label>
+            <div class="otp-input-row" data-otp-channel="phone" aria-label="Mobile verification code">
+              <input class="otp-digit" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" aria-label="SMS code digit 1">
+              <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="SMS code digit 2">
+              <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="SMS code digit 3">
+              <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="SMS code digit 4">
+              <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="SMS code digit 5">
+              <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="SMS code digit 6">
+            </div>
+            <button type="button" class="btn-primary" onclick="verifyAccountContact('phone')">Confirm SMS Code</button>
+          </div>
+        </section>
+
+        <button type="button" class="btn-primary verification-continue" id="verificationContinueButton" onclick="completeRegistrationVerification()" disabled>Continue to VME</button>
+        <button type="button" class="btn-secondary verification-signout" onclick="logout()">Sign out</button>
+      </div>
+
       <div id="passwordResetContainer" style="display: none;">
         <h3 style="margin-bottom: 0.5rem;">Reset your password</h3>
-        <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1rem;">We will send a time-limited reset code to your verified email address.</p>
+        <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1rem;">We will send a time-limited reset code to an email address or mobile number already verified on your account.</p>
         <div class="form-group">
-          <label class="form-label" for="resetEmailInput">Email address</label>
-          <input type="email" class="form-input" id="resetEmailInput" autocomplete="email" required>
+          <label class="form-label" for="resetEmailInput">Email address or mobile number</label>
+          <input type="text" class="form-input" id="resetEmailInput" autocomplete="username" required>
         </div>
         <button type="button" class="btn-secondary" style="width: 100%; margin-bottom: 1rem;" onclick="requestPasswordReset()">Send Reset Code</button>
         <form onsubmit="completePasswordReset(event)">

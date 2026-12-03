@@ -39,6 +39,16 @@ function getRawResponse(url, headers) {
   });
 }
 
+test('registration phone pattern accepts international numbers in Unicode sets mode', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'frontend', 'index.html'), 'utf8');
+  const match = html.match(/<input[^>]*id="regPhoneInput"[^>]*pattern="([^"]+)"/);
+  assert.ok(match, 'registration phone input should define a validation pattern');
+
+  const phonePattern = new RegExp(match[1], 'v');
+  assert.equal(phonePattern.test('+91 98765 00000'), true);
+  assert.equal(phonePattern.test('919876500000'), false);
+});
+
 test('server routes health checks, unknown API paths, and static methods correctly', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vme-server-test-'));
   const port = await getAvailablePort();

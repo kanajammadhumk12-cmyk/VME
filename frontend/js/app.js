@@ -183,6 +183,9 @@ const state = {
   theme: 'dark', // 'dark' or 'light'
 };
 
+let activeVerificationState = null;
+let verificationCountdownTimer = null;
+
 // ==========================================================================
 // INITIALIZATION
 // ==========================================================================
@@ -2720,6 +2723,16 @@ function initSettingsView() {
   const toggleDataShare = document.getElementById('toggleDataShare');
   const toggleBiometric = document.getElementById('toggleBiometric');
   const toggle2FA = document.getElementById('toggle2FA');
+  const contactChannel = document.getElementById('securityContactChannel');
+  if (contactChannel) {
+    contactChannel.addEventListener('change', () => {
+      const input = document.getElementById('securityContactValue');
+      if (!input) return;
+      input.type = contactChannel.value === 'email' ? 'email' : 'tel';
+      input.placeholder = contactChannel.value === 'email' ? 'New email address' : '+91 98765 43210';
+      input.autocomplete = contactChannel.value === 'email' ? 'email' : 'tel';
+    });
+  }
 
   if (toggleContact) {
     toggleContact.checked = state.permissions.contactPermission;
@@ -2761,6 +2774,98 @@ function initSettingsView() {
     });
   }
 }
+
+async function loadAccountSecurityStatus() {
+  if (!state.isLoggedIn || !document.getElementById('securityEmailValue')) return;
+  try {
+    const result = await authApiRequest('/api/auth/security');
+    const emailValue = document.getElementById('securityEmailValue');
+    const phoneValue = document.getElementById('securityPhoneValue');
+    const emailStatus = document.getElementById('securityEmailStatus');
+    const phoneStatus = document.getElementById('securityPhoneStatus');
+    if (emailValue) emailValue.textContent = result.user.email;
+    if (phoneValue) phoneValue.textContent = `+${result.user.phone}`;
+    if (emailStatus) {
+      emailStatus.textContent = result.user.emailVerified ? 'Verified' : 'Unverified';
+      emailStatus.classList.toggle('is-verified', result.user.emailVerified);
+    }
+    if (phoneStatus) {
+      phoneStatus.textContent = result.user.phoneVerified ? 'Verified' : 'Unverified';
+      phoneStatus.classList.toggle('is-verified', result.user.phoneVerified);
+    }
+    const otpArea = document.getElementById('securityContactOtpArea');
+    const pending = document.getElementById('securityContactPending');
+    if (otpArea) otpArea.hidden = !result.pendingContact;
+    if (pending) {
+      pending.textContent = result.pendingContact
+        ? `Waiting to verify ${result.pendingContact.value} by ${result.pendingContact.channel}. Resend is available after 60 seconds.`
+        : '';
+    }
+    const contactInput = document.getElementById('securityContactValue');
+    if (contactInput && result.pendingContact) {
+      const channelSelect = document.getElementById('securityContactChannel');
+      if (channelSelect) {
+        channelSelect.value = result.pendingContact.channel;
+        channelSelect.dispatchEvent(new Event('change'));
+      }
+      contactInput.value = result.pendingContact.channel === 'phone'
+        ? `+${result.pendingContact.value}`
+        : result.pendingContact.value;
+    }
+  } catch (error) {
+    console.warn('Account security details could not be loaded:', error.message);
+    showToast(error.message, 'error');
+  }
+}
+
+window.requestContactChange = async function() {
+  const channel = document.getElementById('securityContactChannel')?.value || 'email';
+  const value = document.getElementById('securityContactValue')?.value.trim() || '';
+  if (!value) {
+    showToast(`Enter the new ${channel === 'email' ? 'email address' : 'mobile number'}.`, 'error');
+    return;
+  }
+  try {
+    const result = await authApiRequest('/api/auth/contact/change', { channel, value });
+    document.getElementById('securityContactOtpArea').hidden = false;
+    document.getElementById('securityContactPending').textContent =
+      `Code sent to ${channel === 'email' ? 'the new email address' : 'the new mobile number'}. It expires in 5 minutes.`;
+    showToast(result.message, 'success');
+    await loadAccountSecurityStatus();
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+};
+
+window.verifyContactChange = async function() {
+  const channel = document.getElementById('securityContactChannel')?.value || 'email';
+  const code = document.getElementById('securityContactOtpInput')?.value.trim() || '';
+  if (!/^\d{6}$/.test(code)) {
+    showToast('Enter the complete 6-digit code.', 'error');
+    return;
+  }
+  try {
+    const result = await authApiRequest('/api/auth/contact/verify', { channel, code });
+    document.getElementById('securityContactOtpInput').value = '';
+    document.getElementById('securityContactOtpArea').hidden = true;
+    showToast(result.message, 'success');
+    await loadAccountSecurityStatus();
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+};
+
+window.cancelContactChange = async function() {
+  try {
+    const result = await authApiRequest('/api/auth/contact/cancel', {});
+    document.getElementById('securityContactOtpInput').value = '';
+    document.getElementById('securityContactOtpArea').hidden = true;
+    showToast(result.message, 'info');
+    await loadAccountSecurityStatus();
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+};
 
 function setLocationPrivacy(val) {
   state.permissions.locationPrivacy = val;
@@ -2881,6 +2986,9 @@ function initAuthModals() {
   const authCloseBtn = document.getElementById('authCloseBtn');
 
   authModal?.addEventListener('close', () => authModal.classList.remove('active'));
+  authModal?.addEventListener('cancel', event => {
+    if (!state.isLoggedIn) event.preventDefault();
+  });
 
   if (authCloseBtn) {
     authCloseBtn.addEventListener('click', closeAuthModal);
@@ -2928,11 +3036,7 @@ function initAuthModals() {
     });
   }
 
-  const regVerificationChannel = document.getElementById('regVerificationChannel');
-  if (regVerificationChannel) {
-    regVerificationChannel.addEventListener('change', updateRegistrationVerificationFields);
-  }
-  updateRegistrationVerificationFields();
+  initOtpInputs();
 }
 
 function openAuthModal(tab = 'login') {
@@ -2947,6 +3051,7 @@ window.openAuthModal = openAuthModal;
 
 function closeAuthModal() {
   const modal = document.getElementById('authModal');
+  if (!state.isLoggedIn) return;
   if (modal?.open) modal.close();
 }
 
@@ -2956,10 +3061,12 @@ function updateAuthTabControls(tab) {
   const loginForm = document.getElementById('loginFormContainer');
   const registerForm = document.getElementById('registerFormContainer');
   const resetForm = document.getElementById('passwordResetContainer');
+  const verificationContainer = document.getElementById('verificationContainer');
   const successContainer = document.getElementById('registrationSuccessContainer');
   const tabSwitcher = document.querySelector('.auth-tab-switch');
   const isLogin = tab === 'login';
   const isRegister = tab === 'register';
+  const isVerification = tab === 'verification';
   const isSuccess = tab === 'success';
 
   tabLogin?.classList.toggle('active', isLogin);
@@ -2967,14 +3074,15 @@ function updateAuthTabControls(tab) {
   if (loginForm) loginForm.style.display = isLogin ? 'block' : 'none';
   if (registerForm) registerForm.style.display = isRegister ? 'block' : 'none';
   if (resetForm) resetForm.style.display = tab === 'reset' ? 'block' : 'none';
+  if (verificationContainer) verificationContainer.style.display = isVerification ? 'block' : 'none';
   if (successContainer) successContainer.style.display = isSuccess ? 'block' : 'none';
-  if (tabSwitcher) tabSwitcher.style.display = (tab === 'reset' || isSuccess) ? 'none' : 'flex';
+  if (tabSwitcher) tabSwitcher.style.display = (tab === 'reset' || isSuccess || isVerification) ? 'none' : 'flex';
 }
 
 function populatePasswordResetEmail() {
   const loginEmail = document.getElementById('loginEmailPhoneInput')?.value.trim() || '';
   const resetEmail = document.getElementById('resetEmailInput');
-  if (resetEmail && loginEmail.includes('@')) resetEmail.value = loginEmail;
+  if (resetEmail && loginEmail) resetEmail.value = loginEmail;
 }
 
 
@@ -3023,15 +3131,19 @@ function updateRegisterFormFields(role) {
   if (mechanicFields) mechanicFields.style.display = role === 'mechanic' ? 'block' : 'none';
   if (electricianFields) electricianFields.style.display = role === 'electrician' ? 'block' : 'none';
   if (technicianLocationFields) technicianLocationFields.style.display = role === 'customer' ? 'none' : 'block';
-  updateRegistrationVerificationFields();
-}
-
-function updateRegistrationVerificationFields() {
-  const channel = document.getElementById('regVerificationChannel')?.value || 'email';
-  const label = document.getElementById('regVerificationCodeLabel');
-  const button = document.getElementById('sendRegistrationCodeButton');
-  if (label) label.textContent = channel === 'phone' ? 'SMS Verification Code:' : 'Email Verification Code:';
-  if (button) button.textContent = channel === 'phone' ? 'Send SMS Code' : 'Send Email Code';
+  for (const technicianRole of ['mechanic', 'electrician']) {
+    const requiredIds = [
+      `${technicianRole}WorkshopName`,
+      `${technicianRole}Experience`,
+      `${technicianRole}City`,
+      `${technicianRole}ServiceArea`,
+      `${technicianRole}Specializations`
+    ];
+    requiredIds.forEach(id => {
+      const input = document.getElementById(id);
+      if (input) input.required = role === technicianRole;
+    });
+  }
 }
 
 window.captureTechnicianLocation = function() {
@@ -3074,7 +3186,11 @@ async function authApiRequest(endpoint, body) {
   } catch {
     throw new Error('The authentication server returned an invalid response.');
   }
-  if (!response.ok) throw new Error(result.error || 'The authentication request failed.');
+  if (!response.ok) {
+    const error = new Error(result.error || 'The authentication request failed.');
+    error.status = response.status;
+    throw error;
+  }
   return result;
 }
 
@@ -3104,6 +3220,7 @@ function applyAuthenticatedUser(user) {
   }
   if (connectedGoogleEmail) connectedGoogleEmail.textContent = user.email;
   renderProfileView();
+  void loadAccountSecurityStatus();
   if (state.activeView === 'service' && state.bookingStep === 5 && user.role === 'customer') {
     state.nearbyTechniciansKey = '';
     void loadNearbyTechnicians();
@@ -3113,15 +3230,25 @@ function applyAuthenticatedUser(user) {
 async function initializeAuthentication() {
   try {
     const { user } = await authApiRequest('/api/auth/session');
-    if (!user) {
-      state.isLoggedIn = false;
-      openAuthModal('login');
+    if (user) {
+      applyAuthenticatedUser(user);
+      closeAuthModal();
       return;
     }
-    applyAuthenticatedUser(user);
-    closeAuthModal();
+
+    state.isLoggedIn = false;
+    try {
+      const verification = await authApiRequest('/api/auth/verification/status');
+      showVerificationScreen(verification);
+      return;
+    } catch (verificationError) {
+      if (verificationError.status !== 401) throw verificationError;
+    }
+
+    openAuthModal('login');
   } catch (error) {
     openAuthModal('login');
+    if (error.status !== 401) showToast(error.message, 'error');
     console.warn('Initial session check skipped:', error.message);
   }
 }
@@ -3157,54 +3284,217 @@ async function logout() {
 }
 window.logout = logout;
 
-window.generateRegistrationOtp = async function() {
-  const form = document.querySelector('#registerFormContainer form');
-  const requiredInputs = [...form.querySelectorAll('input[required]:not(#regOtpInput)')];
-  if (requiredInputs.some(input => !input.reportValidity())) return;
-
-  const password = document.getElementById('regPasswordInput').value;
-  const confirmPassword = document.getElementById('regConfirmPasswordInput').value;
-  if (password !== confirmPassword) {
-    showToast('Passwords do not match.', 'error');
-    return;
-  }
-
-  const role = document.getElementById('regRoleSelect').value;
-  const latitude = document.getElementById('regLatitude').value;
-  const longitude = document.getElementById('regLongitude').value;
-  const rolePrefix = role === 'mechanic' ? 'mechanic' : role === 'electrician' ? 'electrician' : null;
-  if (role !== 'customer' && (!latitude || !longitude)) {
-    showToast('Share your workshop location before registering as a technician.', 'error');
-    return;
-  }
-
-  const button = form.querySelector('button[onclick="generateRegistrationOtp()"]');
-  if (button) button.disabled = true;
-  try {
-    const result = await authApiRequest('/api/auth/register', {
-      name: document.getElementById('regFullNameInput').value,
-      username: document.getElementById('regUsernameInput').value,
-      email: document.getElementById('regEmailInput').value,
-      phone: document.getElementById('regPhoneInput').value,
-      verificationChannel: document.getElementById('regVerificationChannel').value,
-      password,
-      role,
-      latitude: latitude ? Number(latitude) : undefined,
-      longitude: longitude ? Number(longitude) : undefined,
-      ...(rolePrefix ? {
-        workshopName: document.getElementById(`${rolePrefix}WorkshopName`).value,
-        experienceYears: document.getElementById(`${rolePrefix}Experience`).value,
-        city: document.getElementById(`${rolePrefix}City`).value,
-        serviceAreaLimit: document.getElementById(`${rolePrefix}ServiceArea`).value,
-        specializations: document.getElementById(`${rolePrefix}Specializations`).value
-      } : {})
+function initOtpInputs() {
+  document.querySelectorAll('.otp-input-row').forEach(row => {
+    const digits = [...row.querySelectorAll('.otp-digit')];
+    digits.forEach((input, index) => {
+      input.addEventListener('input', () => {
+        const entered = input.value.replace(/\D/g, '');
+        if (entered.length > 1) {
+          const characters = entered.slice(0, digits.length - index);
+          [...characters].forEach((character, characterIndex) => {
+            digits[index + characterIndex].value = character;
+          });
+          if (characters.length) {
+            digits[Math.min(index + characters.length, digits.length) - 1].focus();
+          }
+          return;
+        }
+        input.value = entered;
+        if (input.value && digits[index + 1]) digits[index + 1].focus();
+      });
+      input.addEventListener('keydown', event => {
+        if (event.key === 'Backspace' && !input.value && digits[index - 1]) digits[index - 1].focus();
+        if (event.key === 'ArrowLeft' && digits[index - 1]) digits[index - 1].focus();
+        if (event.key === 'ArrowRight' && digits[index + 1]) digits[index + 1].focus();
+      });
+      input.addEventListener('paste', event => {
+        const pasted = (event.clipboardData?.getData('text') || '')
+          .replace(/\D/g, '')
+          .slice(0, digits.length);
+        if (!pasted) return;
+        event.preventDefault();
+        digits.forEach((digit, digitIndex) => { digit.value = pasted[digitIndex] || ''; });
+        digits[Math.min(pasted.length, digits.length) - 1].focus();
+      });
     });
+  });
+}
+
+function getOtpCode(channel) {
+  return [...document.querySelectorAll(`[data-otp-channel="${channel}"] .otp-digit`)]
+    .map(input => input.value)
+    .join('');
+}
+
+function clearOtpCode(channel) {
+  const inputs = [...document.querySelectorAll(`[data-otp-channel="${channel}"] .otp-digit`)];
+  inputs.forEach(input => { input.value = ''; });
+  inputs[0]?.focus();
+}
+
+function renderVerificationStatus(data) {
+  activeVerificationState = data;
+  const user = data.user;
+  const name = document.getElementById('verificationUserName');
+  const email = document.getElementById('verificationEmailAddress');
+  const phone = document.getElementById('verificationPhoneNumber');
+  if (name) name.textContent = `Welcome, ${user.name}`;
+  if (email) email.textContent = user.email;
+  if (phone) phone.textContent = `+${user.phone}`;
+
+  for (const channel of ['email', 'phone']) {
+    const status = data.verification[channel];
+    const statusElement = document.getElementById(`${channel}VerificationStatus`);
+    const sendButton = document.getElementById(`send${channel === 'email' ? 'Email' : 'Phone'}VerificationButton`);
+    const challenge = document.getElementById(`${channel}OtpChallenge`);
+    const countdown = document.getElementById(`${channel}VerificationCountdown`);
+    const valueInput = document.getElementById(channel === 'email' ? 'correctEmailInput' : 'correctPhoneInput');
+    const correctionRow = document.getElementById(`${channel}CorrectionRow`);
+    if (statusElement) {
+      statusElement.textContent = status.verified ? 'Verified' : 'Not verified';
+      statusElement.classList.toggle('is-verified', status.verified);
+    }
+    if (sendButton) {
+      sendButton.disabled = status.verified || status.resendAvailableInSeconds > 0;
+      sendButton.textContent = status.verified
+        ? 'Verified'
+        : status.resendAvailableInSeconds > 0 ? 'Resend code' : status.expiresInSeconds > 0 ? 'Resend code' : `Verify ${channel === 'email' ? 'Email' : 'Mobile'}`;
+    }
+    if (challenge) challenge.hidden = status.verified || (status.expiresInSeconds <= 0 && status.resendAvailableInSeconds <= 0);
+    if (correctionRow) correctionRow.hidden = status.verified;
+    if (countdown) {
+      countdown.textContent = status.resendAvailableInSeconds > 0
+        ? `Resend available in ${status.resendAvailableInSeconds}s`
+        : status.expiresInSeconds > 0 ? `Code expires in ${status.expiresInSeconds}s` : '';
+    }
+    if (valueInput) valueInput.value = channel === 'email' ? user.email : `+${user.phone}`;
+  }
+
+  const continueButton = document.getElementById('verificationContinueButton');
+  if (continueButton) {
+    continueButton.disabled = !(data.verification.email.verified && data.verification.phone.verified);
+  }
+}
+
+function showVerificationScreen(data) {
+  renderVerificationStatus(data);
+  openAuthModal('verification');
+  if (verificationCountdownTimer) clearInterval(verificationCountdownTimer);
+  verificationCountdownTimer = setInterval(() => {
+    if (!activeVerificationState) return;
+    for (const channel of ['email', 'phone']) {
+      const status = activeVerificationState.verification[channel];
+      if (status.resendAvailableInSeconds > 0) status.resendAvailableInSeconds -= 1;
+      if (status.expiresInSeconds > 0) status.expiresInSeconds -= 1;
+    }
+    renderVerificationStatus(activeVerificationState);
+  }, 1000);
+}
+
+async function refreshVerificationStatus() {
+  const result = await authApiRequest('/api/auth/verification/status');
+  renderVerificationStatus(result);
+  return result;
+}
+
+window.sendAccountVerificationCode = async function(channel) {
+  const button = document.getElementById(`send${channel === 'email' ? 'Email' : 'Phone'}VerificationButton`);
+  if (button) {
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+  }
+  try {
+    const result = await authApiRequest('/api/auth/verification/send', { channel });
     showToast(result.message, 'success');
-    document.getElementById('regOtpInput').focus();
+    await refreshVerificationStatus();
+    const firstDigit = document.querySelector(`[data-otp-channel="${channel}"] .otp-digit`);
+    firstDigit?.focus();
+  } catch (error) {
+    showToast(error.message, 'error');
+    try {
+      await refreshVerificationStatus();
+    } catch (statusError) {
+      console.warn('Verification status refresh failed:', statusError.message);
+    }
+  } finally {
+    if (button) {
+      button.removeAttribute('aria-busy');
+      if (!activeVerificationState?.verification[channel]?.verified) {
+        button.disabled = activeVerificationState?.verification[channel]?.resendAvailableInSeconds > 0;
+      }
+    }
+  }
+};
+
+window.verifyAccountContact = async function(channel) {
+  const code = getOtpCode(channel);
+  if (!/^\d{6}$/.test(code)) {
+    showToast('Enter all six digits of the verification code.', 'error');
+    return;
+  }
+  const button = document.querySelector(`#${channel}OtpChallenge button`);
+  if (button) {
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+  }
+  try {
+    const result = await authApiRequest('/api/auth/verification/verify', { channel, code });
+    renderVerificationStatus(result);
+    clearOtpCode(channel);
+    showToast(`${channel === 'email' ? 'Email' : 'Mobile number'} verified.`, 'success');
   } catch (error) {
     showToast(error.message, 'error');
   } finally {
-    if (button) button.disabled = false;
+    if (button) {
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+    }
+  }
+};
+
+window.correctPendingContact = async function(channel) {
+  const value = document.getElementById(channel === 'email' ? 'correctEmailInput' : 'correctPhoneInput')?.value.trim();
+  if (!value) {
+    showToast(`Enter the correct ${channel === 'email' ? 'email address' : 'mobile number'}.`, 'error');
+    return;
+  }
+  try {
+    const result = await authApiRequest('/api/auth/verification/contact', { channel, value });
+    renderVerificationStatus(result);
+    clearOtpCode(channel);
+    showToast(`${channel === 'email' ? 'Email address' : 'Mobile number'} updated. Request a new code.`, 'success');
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+};
+
+window.completeRegistrationVerification = async function() {
+  const button = document.getElementById('verificationContinueButton');
+  if (button) {
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+  }
+  try {
+    const result = await authApiRequest('/api/auth/verification/complete', {});
+    applyAuthenticatedUser(result.user);
+    closeAuthModal();
+    if (verificationCountdownTimer) clearInterval(verificationCountdownTimer);
+    activeVerificationState = null;
+    showToast(`Welcome to VME, ${result.user.name}.`, 'success');
+  } catch (error) {
+    showToast(error.message, 'error');
+    try {
+      await refreshVerificationStatus();
+    } catch (statusError) {
+      console.warn('Verification status refresh failed:', statusError.message);
+    }
+  } finally {
+    if (button) {
+      button.removeAttribute('aria-busy');
+      button.disabled = !(activeVerificationState?.verification.email.verified &&
+        activeVerificationState?.verification.phone.verified);
+    }
   }
 };
 
@@ -3221,16 +3511,27 @@ window.handleLoginSubmit = async function(e) {
   }
 
   const button = document.querySelector('#loginFormContainer button[type="submit"]');
-  if (button) button.disabled = true;
+  if (button) {
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+  }
   try {
     const result = await authApiRequest('/api/auth/login', { emailOrPhone, password, role, rememberMe });
+    if (result.verificationRequired) {
+      showVerificationScreen(result);
+      showToast(result.message, 'info');
+      return;
+    }
     applyAuthenticatedUser(result.user);
     closeAuthModal();
     showToast(`Welcome back, ${result.user.name}.`, 'success');
   } catch (error) {
     showToast(error.message, 'error');
   } finally {
-    if (button) button.disabled = false;
+    if (button) {
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+    }
   }
 };
 
@@ -3298,40 +3599,53 @@ window.copyRegistrationId = function() {
 
 window.handleRegisterSubmit = async function(e) {
   if (e) e.preventDefault();
-  const email = document.getElementById('regEmailInput')?.value.trim();
   const confirmPass = document.getElementById('regConfirmPasswordInput')?.value;
-  const otp = document.getElementById('regOtpInput')?.value;
-  const verificationChannel = document.getElementById('regVerificationChannel')?.value || 'email';
   const password = document.getElementById('regPasswordInput')?.value;
   if (password !== confirmPass) {
     showToast('Passwords do not match.', 'error');
     return;
   }
-  if (!otp) {
-    showToast(`Send the ${verificationChannel === 'phone' ? 'SMS' : 'email'} verification code before completing registration.`, 'error');
-    return;
-  }
 
   const button = document.querySelector('#registerFormContainer button[type="submit"]');
-  if (button) button.disabled = true;
+  if (button) {
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+  }
   try {
-    const result = await authApiRequest('/api/auth/verify-registration', {
-      email,
-      code: otp,
-      verificationChannel
-    });
-    const user = result.user;
-    if (user.role === 'mechanic' || user.role === 'electrician') {
-      showRegistrationSuccessModal(user);
-    } else {
-      applyAuthenticatedUser(user);
-      closeAuthModal();
-      showToast(`Your ${verificationChannel === 'phone' ? 'mobile number' : 'email'} is verified. Welcome, ${user.name}!`, 'success');
+    const role = document.getElementById('regRoleSelect').value;
+    const latitude = document.getElementById('regLatitude').value;
+    const longitude = document.getElementById('regLongitude').value;
+    const rolePrefix = role === 'mechanic' ? 'mechanic' : role === 'electrician' ? 'electrician' : null;
+    if (role !== 'customer' && (!latitude || !longitude)) {
+      showToast('Share your workshop location before registering as a technician.', 'error');
+      return;
     }
+    const result = await authApiRequest('/api/auth/register', {
+      name: document.getElementById('regFullNameInput').value,
+      username: document.getElementById('regUsernameInput').value,
+      email: document.getElementById('regEmailInput').value,
+      phone: document.getElementById('regPhoneInput').value,
+      password,
+      role,
+      latitude: latitude ? Number(latitude) : undefined,
+      longitude: longitude ? Number(longitude) : undefined,
+      ...(rolePrefix ? {
+        workshopName: document.getElementById(`${rolePrefix}WorkshopName`).value,
+        experienceYears: document.getElementById(`${rolePrefix}Experience`).value,
+        city: document.getElementById(`${rolePrefix}City`).value,
+        serviceAreaLimit: document.getElementById(`${rolePrefix}ServiceArea`).value,
+        specializations: document.getElementById(`${rolePrefix}Specializations`).value
+      } : {})
+    });
+    showVerificationScreen(result);
+    showToast(result.message, 'success');
   } catch (error) {
     showToast(error.message, 'error');
   } finally {
-    if (button) button.disabled = false;
+    if (button) {
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+    }
   }
 };
 
@@ -3340,25 +3654,34 @@ window.requestPasswordReset = async function() {
   if (!emailInput.reportValidity()) return;
 
   const button = document.querySelector('#passwordResetContainer > button');
-  if (button) button.disabled = true;
+  if (button) {
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+  }
   try {
-    const result = await authApiRequest('/api/auth/password-reset/request', { email: emailInput.value });
+    const result = await authApiRequest('/api/auth/password-reset/request', { emailOrPhone: emailInput.value });
     showToast(result.message, 'success');
     document.getElementById('resetCodeInput').focus();
   } catch (error) {
     showToast(error.message, 'error');
   } finally {
-    if (button) button.disabled = false;
+      if (button) {
+        button.disabled = false;
+        button.removeAttribute('aria-busy');
+      }
   }
 };
 
 window.completePasswordReset = async function(e) {
   if (e) e.preventDefault();
   const button = document.querySelector('#passwordResetContainer form button[type="submit"]');
-  if (button) button.disabled = true;
+  if (button) {
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+  }
   try {
     const result = await authApiRequest('/api/auth/password-reset/complete', {
-      email: document.getElementById('resetEmailInput').value,
+      emailOrPhone: document.getElementById('resetEmailInput').value,
       code: document.getElementById('resetCodeInput').value,
       password: document.getElementById('resetPasswordInput').value
     });
@@ -3367,7 +3690,10 @@ window.completePasswordReset = async function(e) {
   } catch (error) {
     showToast(error.message, 'error');
   } finally {
-    if (button) button.disabled = false;
+    if (button) {
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+    }
   }
 };
 

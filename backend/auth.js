@@ -8,15 +8,19 @@ const {
   scrypt,
   timingSafeEqual
 } = require('node:crypto');
+const bcrypt = require('bcryptjs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 const nodemailer = require('nodemailer');
 
 const scryptAsync = promisify(scrypt);
 const SESSION_COOKIE = 'vme_session';
+const VERIFICATION_COOKIE = 'vme_verification';
 const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_DURATION_WITHOUT_REMEMBER_MS = 12 * 60 * 60 * 1000;
-const VERIFICATION_DURATION_MS = 10 * 60 * 1000;
+const VERIFICATION_SESSION_DURATION_MS = 2 * 60 * 60 * 1000;
+const VERIFICATION_DURATION_MS = 5 * 60 * 1000;
+const PASSWORD_RESET_DURATION_MS = 10 * 60 * 1000;
 const RESEND_DELAY_MS = 60 * 1000;
 const MAX_VERIFICATION_ATTEMPTS = 5;
 const MAX_BODY_BYTES = 16 * 1024;
@@ -36,14 +40,33 @@ class AuthError extends Error {
   }
 }
 
-async function hashPassword(password, salt = randomBytes(PASSWORD_SALT_BYTES)) {
-  const hash = await scryptAsync(password, salt, PASSWORD_HASH_BYTES);
-  return { hash: hash.toString('hex'), salt: salt.toString('hex') };
+function normalizeBcryptPassword(password) {
+  return createHash('sha256').update('vme-bcrypt-sha256\0').update(password).digest('base64');
+}
+
+async function hashPassword(password) {
+  return { hash: await bcrypt.hash(normalizeBcryptPassword(password), 12), salt: '', algorithm: 'bcrypt' };
+}
+
+async function verifyPassword(password, user, dummyHash) {
+  if (!user) return bcrypt.compare(normalizeBcryptPassword(password), dummyHash);
+  if (user.password_algorithm === 'bcrypt' || user.password_hash.startsWith('$2')) {
+    return bcrypt.compare(normalizeBcryptPassword(password), user.password_hash);
+  }
+
+  const salt = user ? Buffer.from(user.password_salt, 'hex') : Buffer.alloc(PASSWORD_SALT_BYTES);
+  const candidateHash = await scryptAsync(password, salt, PASSWORD_HASH_BYTES);
+  const expectedHash = user ? user.password_hash : '0'.repeat(PASSWORD_HASH_BYTES * 2);
+  return safeEqualHex(candidateHash.toString('hex'), expectedHash);
 }
 
 function safeEqualHex(left, right) {
   if (typeof left !== 'string' || typeof right !== 'string' || left.length !== right.length) return false;
   return timingSafeEqual(Buffer.from(left, 'hex'), Buffer.from(right, 'hex'));
+}
+
+function otpEmailHtml(heading, description, code, expiry) {
+  return `<div style="margin:0;padding:32px 16px;background:#f1f5f9;font-family:Arial,sans-serif;color:#172033"><div style="max-width:480px;margin:0 auto;padding:32px;background:#fff;border-radius:16px"><div style="font-size:22px;font-weight:800;letter-spacing:2px;color:#0f766e">VME</div><h1 style="margin:24px 0 8px;font-size:22px">${heading}</h1><p style="line-height:1.6;color:#475569">${description}</p><div style="margin:24px 0;padding:18px;border-radius:12px;background:#f0fdfa;text-align:center;font-size:32px;font-weight:800;letter-spacing:8px;color:#115e59">${code}</div><p style="line-height:1.6;color:#475569">This code expires in ${expiry}. If you did not request it, you can ignore this email.</p><hr style="margin:24px 0;border:0;border-top:1px solid #e2e8f0"><p style="margin:0;font-size:12px;color:#64748b">VME — Vehicle Mechanic Electrician</p></div></div>`;
 }
 
 function safeUser(user) {
@@ -54,7 +77,10 @@ function safeUser(user) {
     username: user.username,
     email: user.email,
     phone: user.phone,
-    role: user.role
+    role: user.role,
+    emailVerified: user.email_verified === 1,
+    phoneVerified: user.phone_verified === 1,
+    registrationVerified: user.email_verified === 1 && user.phone_verified === 1
   };
 }
 
@@ -176,9 +202,13 @@ function normalizeTechnicianProfile(body, role) {
   if (role === 'customer') return { technicianProfile: null };
 
   const profileText = (key, label, maxLength, fallback = '') => {
-    if (body[key] === undefined) return fallback;
+    if (body[key] === undefined) {
+      if (fallback) return fallback;
+      throw new AuthError(400, `${label} is required.`);
+    }
     if (typeof body[key] !== 'string') throw new AuthError(400, `${label} must be text.`);
     const value = body[key].trim();
+    if (!value) throw new AuthError(400, `${label} is required.`);
     if (value.length > maxLength) throw new AuthError(400, `${label} must be ${maxLength} characters or fewer.`);
     return value;
   };
@@ -186,9 +216,9 @@ function normalizeTechnicianProfile(body, role) {
   if (rawExperience !== undefined && typeof rawExperience !== 'number' && typeof rawExperience !== 'string') {
     throw new AuthError(400, 'Enter experience as a whole number between 0 and 80 years.');
   }
-  const experienceYears = rawExperience === undefined || (typeof rawExperience === 'string' && !rawExperience.trim())
-    ? 1
-    : Number(rawExperience);
+  const experienceYears = typeof rawExperience === 'string' && !rawExperience.trim()
+    ? Number.NaN
+    : rawExperience === undefined ? Number.NaN : Number(rawExperience);
   if (!Number.isInteger(experienceYears) || experienceYears < 0 || experienceYears > 80) {
     throw new AuthError(400, 'Enter experience as a whole number between 0 and 80 years.');
   }
@@ -197,13 +227,8 @@ function normalizeTechnicianProfile(body, role) {
     technicianProfile: {
       workshopName: profileText('workshopName', 'Workshop name', 150),
       experienceYears,
-      city: profileText('city', 'City', 100, 'Bengaluru') || 'Bengaluru',
-      serviceAreaLimit: profileText(
-        'serviceAreaLimit',
-        'Service area',
-        100,
-        role === 'mechanic' ? '15 km radius' : '20 km radius'
-      ),
+      city: profileText('city', 'Service location', 100),
+      serviceAreaLimit: profileText('serviceAreaLimit', 'Service area', 100),
       specializations: profileText('specializations', 'Specializations', 500)
     }
   };
@@ -236,36 +261,51 @@ function isValidCode(value) {
   return typeof value === 'string' && VERIFICATION_CODE_RE.test(value);
 }
 
-async function sendTwilioSms(to, code, purpose = 'verification') {
+function getTwilioVerifyCredentials() {
   const accountSid = process.env.TWILIO_ACCOUNT_SID;
   const authToken = process.env.TWILIO_AUTH_TOKEN;
-  const messagingServiceSid = process.env.TWILIO_MESSAGING_SERVICE_SID;
-  const from = process.env.TWILIO_FROM;
-  if (!accountSid || !authToken || (!messagingServiceSid && !from)) {
-    throw new AuthError(503, 'Phone verification is not configured. Set the Twilio credentials and sender in the server environment.');
+  const serviceSid = process.env.TWILIO_VERIFY_SERVICE_SID;
+  if (!accountSid || !authToken || !serviceSid) {
+    throw new AuthError(503, 'Phone verification is not configured. Set the Twilio credentials and Verify Service SID in the server environment.');
   }
+  return { accountSid, authToken, serviceSid };
+}
 
-  const parameters = new URLSearchParams({
-    To: to,
-    Body: `Your VME ${purpose} code is ${code}. It expires in 10 minutes.`
-  });
-  if (messagingServiceSid) parameters.set('MessagingServiceSid', messagingServiceSid);
-  else parameters.set('From', from);
-
+async function requestTwilioVerification(endpoint, parameters, { invalidWhenNotFound = false } = {}) {
+  const { accountSid, authToken, serviceSid } = getTwilioVerifyCredentials();
   const response = await fetch(
-    `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/Messages.json`,
+    `https://verify.twilio.com/v2/Services/${encodeURIComponent(serviceSid)}/${endpoint}`,
     {
       method: 'POST',
       headers: {
         Authorization: `Basic ${Buffer.from([accountSid, authToken].join(':')).toString('base64')}`,
         'Content-Type': 'application/x-www-form-urlencoded'
       },
-      body: parameters,
+      body: new URLSearchParams(parameters),
       signal: AbortSignal.timeout(15000)
     }
   );
-  await response.text();
-  if (!response.ok) throw new Error(`Twilio rejected the SMS request (HTTP ${response.status}).`);
+  const result = await response.json().catch(() => ({}));
+  if (invalidWhenNotFound && response.status === 404) return null;
+  if (!response.ok) throw new Error(`Twilio Verify rejected the request (HTTP ${response.status}).`);
+  return result;
+}
+
+async function startTwilioVerification(to) {
+  await requestTwilioVerification('Verifications', {
+    To: to,
+    Channel: 'sms',
+    CustomFriendlyName: 'VME'
+  });
+}
+
+async function checkTwilioVerification(to, code) {
+  const result = await requestTwilioVerification(
+    'VerificationCheck',
+    { To: to, Code: code },
+    { invalidWhenNotFound: true }
+  );
+  return result?.status === 'approved';
 }
 
 const PREFIX_BY_ROLE = {
@@ -322,21 +362,35 @@ function migrateAuthDatabase(database) {
     latitude: 'REAL',
     longitude: 'REAL',
     registration_id: 'TEXT',
+    password_algorithm: "TEXT NOT NULL DEFAULT 'scrypt'",
     phone_verified: 'INTEGER NOT NULL DEFAULT 0',
     registration_verified: 'INTEGER NOT NULL DEFAULT 0',
-    verification_channel: "TEXT NOT NULL DEFAULT 'email'"
+    verification_channel: "TEXT NOT NULL DEFAULT 'email'",
+    pending_email: 'TEXT COLLATE NOCASE',
+    pending_phone: 'TEXT'
   });
-  database.exec('UPDATE users SET registration_verified = 1 WHERE email_verified = 1 AND registration_verified = 0');
+  database.exec(`
+    UPDATE users
+    SET registration_verified = CASE
+      WHEN email_verified = 1 AND phone_verified = 1 THEN 1 ELSE 0
+    END
+  `);
+  database.exec('DELETE FROM auth_sessions WHERE user_id IN (SELECT id FROM users WHERE registration_verified = 0)');
   addMissingColumns(database, 'password_reset_codes', {
     channel: "TEXT NOT NULL DEFAULT 'email'"
   });
   database.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_registration_id_idx ON users(registration_id)');
+  database.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS users_pending_email_idx ON users(pending_email) WHERE pending_email IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS users_pending_phone_idx ON users(pending_phone) WHERE pending_phone IS NOT NULL;
+  `);
   assignMissingRegistrationIds(database);
 }
 
 function createAuthService({
   createTransport = nodemailer.createTransport,
-  sendSms = sendTwilioSms
+  sendSms = startTwilioVerification,
+  verifySms = checkTwilioVerification
 } = {}) {
   const databasePath = process.env.VME_DB_PATH || path.join(__dirname, 'data', 'vme.sqlite');
   fs.mkdirSync(path.dirname(databasePath), { recursive: true });
@@ -355,6 +409,7 @@ function createAuthService({
       phone TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
       password_salt TEXT NOT NULL,
+      password_algorithm TEXT NOT NULL DEFAULT 'scrypt',
       role TEXT NOT NULL CHECK (role IN ('customer', 'mechanic', 'electrician')),
       latitude REAL,
       longitude REAL,
@@ -362,6 +417,8 @@ function createAuthService({
       phone_verified INTEGER NOT NULL DEFAULT 0,
       registration_verified INTEGER NOT NULL DEFAULT 0,
       verification_channel TEXT NOT NULL DEFAULT 'email' CHECK (verification_channel IN ('email', 'phone')),
+      pending_email TEXT COLLATE NOCASE,
+      pending_phone TEXT,
       created_at INTEGER NOT NULL
     );
 
@@ -407,6 +464,20 @@ function createAuthService({
       created_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS verification_sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS contact_verification_changes (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      channel TEXT NOT NULL CHECK (channel IN ('email', 'phone')),
+      contact_value TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS bookings (
       id TEXT PRIMARY KEY,
       customer_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -436,8 +507,11 @@ function createAuthService({
     );
 
     CREATE INDEX IF NOT EXISTS auth_sessions_expires_at_idx ON auth_sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS verification_sessions_expires_at_idx ON verification_sessions(expires_at);
     CREATE INDEX IF NOT EXISTS verification_codes_expires_at_idx ON email_verification_codes(expires_at);
     CREATE INDEX IF NOT EXISTS phone_verification_codes_expires_at_idx ON phone_verification_codes(expires_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS contact_verification_values_idx
+      ON contact_verification_changes(channel, contact_value COLLATE NOCASE);
     CREATE INDEX IF NOT EXISTS bookings_customer_created_idx ON bookings(customer_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS bookings_technician_created_idx ON bookings(technician_id, created_at DESC);
   `);
@@ -458,11 +532,13 @@ function createAuthService({
 
   const ready = Promise.resolve();
   execute('DELETE FROM auth_sessions WHERE expires_at <= ?', [Date.now()]);
+  execute('DELETE FROM verification_sessions WHERE expires_at <= ?', [Date.now()]);
   execute('DELETE FROM email_verification_codes WHERE expires_at <= ?', [Date.now()]);
   execute('DELETE FROM phone_verification_codes WHERE expires_at <= ?', [Date.now()]);
   execute('DELETE FROM password_reset_codes WHERE expires_at <= ?', [Date.now()]);
 
   const rateLimits = new Map();
+  const dummyBcryptHash = bcrypt.hashSync(randomBytes(32).toString('hex'), 12);
   let smtpTransport;
 
   function rateLimit(req, action, limit, windowMs) {
@@ -518,6 +594,13 @@ function createAuthService({
     return createHmac('sha256', secret).update(code).digest('hex');
   }
 
+  function appendSetCookie(res, value) {
+    const current = res.getHeader('Set-Cookie');
+    res.setHeader('Set-Cookie', current
+      ? [...(Array.isArray(current) ? current : [current]), value]
+      : value);
+  }
+
   function createSession(userId, res, rememberMe = true) {
     const token = randomBytes(32).toString('base64url');
     const now = Date.now();
@@ -538,13 +621,38 @@ function createAuthService({
     ];
     if (rememberMe) cookieParts.push(`Max-Age=${Math.floor(SESSION_DURATION_MS / 1000)}`);
     if (process.env.NODE_ENV === 'production') cookieParts.push('Secure');
-    res.setHeader('Set-Cookie', cookieParts.join('; '));
+    appendSetCookie(res, cookieParts.join('; '));
+  }
+
+  function createVerificationSession(userId, res) {
+    const token = randomBytes(32).toString('base64url');
+    const now = Date.now();
+    execute(`
+      INSERT INTO verification_sessions (token_hash, user_id, expires_at, created_at)
+      VALUES (?, ?, ?, ?)
+    `, [createHash('sha256').update(token).digest('hex'), userId, now + VERIFICATION_SESSION_DURATION_MS, now]);
+
+    const cookieParts = [
+      `${VERIFICATION_COOKIE}=${token}`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      `Max-Age=${Math.floor(VERIFICATION_SESSION_DURATION_MS / 1000)}`
+    ];
+    if (process.env.NODE_ENV === 'production') cookieParts.push('Secure');
+    appendSetCookie(res, cookieParts.join('; '));
+  }
+
+  function clearVerificationCookie(res) {
+    const cookieParts = [`${VERIFICATION_COOKIE}=`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+    if (process.env.NODE_ENV === 'production') cookieParts.push('Secure');
+    appendSetCookie(res, cookieParts.join('; '));
   }
 
   function clearSessionCookie(res) {
     const cookieParts = [`${SESSION_COOKIE}=`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
     if (process.env.NODE_ENV === 'production') cookieParts.push('Secure');
-    res.setHeader('Set-Cookie', cookieParts.join('; '));
+    appendSetCookie(res, cookieParts.join('; '));
   }
 
   async function getSessionUser(req) {
@@ -560,11 +668,29 @@ function createAuthService({
     `, [tokenHash]);
 
     if (!session) return null;
-    if (session.expires_at <= Date.now()) {
+    if (session.expires_at <= Date.now() ||
+        session.email_verified !== 1 || session.phone_verified !== 1 || session.registration_verified !== 1) {
       await execute('DELETE FROM auth_sessions WHERE token_hash = ?', [tokenHash]);
       return null;
     }
 
+    return session;
+  }
+
+  async function getVerificationUser(req) {
+    const token = getCookie(req, VERIFICATION_COOKIE);
+    if (!token || token.length > 128) return null;
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    const session = await first(`
+      SELECT users.*, verification_sessions.expires_at, verification_sessions.token_hash
+      FROM verification_sessions
+      JOIN users ON users.id = verification_sessions.user_id
+      WHERE verification_sessions.token_hash = ?
+    `, [tokenHash]);
+    if (!session || session.expires_at <= Date.now()) {
+      if (session) await execute('DELETE FROM verification_sessions WHERE token_hash = ?', [tokenHash]);
+      return null;
+    }
     return session;
   }
 
@@ -574,8 +700,8 @@ function createAuthService({
       from,
       to: email,
       subject: 'Your VME email verification code',
-      text: `Your VME verification code is ${code}. It expires in 10 minutes. If you did not request this code, you can ignore this email.`,
-      html: `<p>Your VME verification code is:</p><p style="font-size:24px;font-weight:bold;letter-spacing:6px">${code}</p><p>It expires in 10 minutes. If you did not request this code, you can ignore this email.</p>`
+      text: `Your VME verification code is ${code}. It expires in 5 minutes. If you did not request this code, you can ignore this email.`,
+      html: otpEmailHtml('Verify your email', 'Enter this one-time code in VME to verify your account.', code, '5 minutes')
     });
   }
 
@@ -586,246 +712,273 @@ function createAuthService({
       to: email,
       subject: 'Your VME password reset code',
       text: `Your VME password reset code is ${code}. It expires in 10 minutes. If you did not request this code, secure your account by ignoring this email and contacting VME support.`,
-      html: `<p>Your VME password reset code is:</p><p style="font-size:24px;font-weight:bold;letter-spacing:6px">${code}</p><p>It expires in 10 minutes. If you did not request this code, ignore this email.</p>`
+      html: otpEmailHtml('Reset your password', 'Enter this one-time code to continue resetting your VME password.', code, '10 minutes')
     });
   }
 
-  async function getPendingRegistration(input, res) {
-    const existing = await first(`
-      SELECT * FROM users WHERE email = ? OR LOWER(username) = LOWER(?) OR phone = ?
-    `, [input.email, input.username, input.phone]);
-    if (existing?.registration_verified) {
-      throw new AuthError(409, 'An account already exists with that email, username, or phone number.');
-    }
-
-    if (existing) {
-      const previousChannel = existing.verification_channel || 'email';
-      const previousTable = previousChannel === 'email' ? 'email_verification_codes' : 'phone_verification_codes';
-      const previousCode = await first(`SELECT sent_at FROM ${previousTable} WHERE user_id = ?`, [existing.id]);
-      if (previousCode && Date.now() - previousCode.sent_at < RESEND_DELAY_MS) {
-        sendJson(res, 202, {
-          message: `A verification code was sent recently by ${previousChannel}. Check it or wait before requesting another.`,
-          expiresInSeconds: Math.floor(VERIFICATION_DURATION_MS / 1000)
-        });
-        return null;
-      }
-    }
-
-    return { existing };
+  function getVerificationTable(channel) {
+    return channel === 'email' ? 'email_verification_codes' : 'phone_verification_codes';
   }
 
-  function persistPendingRegistration({
-    existing,
-    input,
-    passwordHash,
-    passwordSalt,
-    userId,
-    registrationId,
-    code,
-    now,
-    verificationTable
-  }) {
-    const savePendingRegistration = () => {
-      if (existing) {
-        execute(`
-          UPDATE users SET full_name = ?, username = ?, email = ?, phone = ?,
-              password_hash = ?, password_salt = ?, role = ?, latitude = ?, longitude = ?,
-              registration_id = ?, verification_channel = ?
-          WHERE id = ? AND registration_verified = 0
-          `, [
-          input.name,
-          input.username,
-          input.email,
-          input.phone,
-          passwordHash,
-          passwordSalt,
-          input.role,
-          input.latitude,
-          input.longitude,
-          registrationId,
-          input.verificationChannel,
-          userId
-        ]);
-      } else {
-        execute(`
-            INSERT INTO users (
-              id, registration_id, full_name, username, email, phone, password_hash, password_salt, role,
-              latitude, longitude, verification_channel, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `, [
-          userId,
-          registrationId,
-          input.name,
-          input.username,
-          input.email,
-          input.phone,
-          passwordHash,
-          passwordSalt,
-          input.role,
-          input.latitude,
-          input.longitude,
-          input.verificationChannel,
-          now
-        ]);
-      }
+  function userHasBothVerifications(user) {
+    return user.email_verified === 1 && user.phone_verified === 1;
+  }
 
-      if (input.technicianProfile) {
-        const profile = input.technicianProfile;
-        execute(`
-          INSERT INTO technician_profiles (
-            user_id, workshop_name, experience_years, city, service_area_limit, specializations, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(user_id) DO UPDATE SET
-            workshop_name = excluded.workshop_name,
-            experience_years = excluded.experience_years,
-            city = excluded.city,
-            service_area_limit = excluded.service_area_limit,
-            specializations = excluded.specializations
-        `, [
-          userId,
-          profile.workshopName,
-          profile.experienceYears,
-          profile.city,
-          profile.serviceAreaLimit,
-          profile.specializations,
-          now
-        ]);
-      } else {
-        execute('DELETE FROM technician_profiles WHERE user_id = ?', [userId]);
-      }
+  async function registrationStatus(user) {
+    const channelStatus = {};
+    for (const channel of ['email', 'phone']) {
+      const challenge = await first(`SELECT sent_at, expires_at FROM ${getVerificationTable(channel)} WHERE user_id = ?`, [user.id]);
+      channelStatus[channel] = {
+        verified: user[`${channel}_verified`] === 1,
+        expiresInSeconds: challenge ? Math.max(0, Math.ceil((challenge.expires_at - Date.now()) / 1000)) : 0,
+        resendAvailableInSeconds: challenge
+          ? Math.max(0, Math.ceil((challenge.sent_at + RESEND_DELAY_MS - Date.now()) / 1000))
+          : 0
+      };
+    }
+    return { user: safeUser(user), verification: channelStatus };
+  }
 
-      execute('DELETE FROM email_verification_codes WHERE user_id = ?', [userId]);
-      execute('DELETE FROM phone_verification_codes WHERE user_id = ?', [userId]);
-      execute(`
-        INSERT INTO ${verificationTable} (user_id, code_hash, expires_at, attempts, sent_at)
-        VALUES (?, ?, ?, 0, ?)
-      `, [userId, hashVerificationCode(code), now + VERIFICATION_DURATION_MS, now]);
-    };
+  async function register(req, res) {
+    rateLimit(req, 'register', 10, 15 * 60 * 1000);
+    const input = normalizeRegistration(await readJson(req));
+    const duplicate = await first(`
+      SELECT id FROM users WHERE email = ? OR LOWER(username) = LOWER(?) OR phone = ?
+    `, [input.email, input.username, input.phone]);
+    if (duplicate) {
+      throw new AuthError(409, 'An account already exists with that email, username, or phone number. Sign in to continue verification.');
+    }
+
+    const { hash: passwordHash, salt: passwordSalt, algorithm: passwordAlgorithm } = await hashPassword(input.password);
+    const now = Date.now();
+    const userId = randomBytes(16).toString('hex');
+    const registrationId = input.role === 'customer' ? null : generateRegistrationId(database, input.role);
 
     try {
-      transaction(savePendingRegistration);
+      transaction(() => {
+        execute(`
+          INSERT INTO users (
+            id, registration_id, full_name, username, email, phone, password_hash, password_salt,
+            password_algorithm, role, latitude, longitude, registration_verified, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        `, [
+          userId,
+          registrationId,
+          input.name,
+          input.username,
+          input.email,
+          input.phone,
+          passwordHash,
+          passwordSalt,
+          passwordAlgorithm,
+          input.role,
+          input.latitude,
+          input.longitude,
+          now
+        ]);
+        if (input.technicianProfile) {
+          const profile = input.technicianProfile;
+          execute(`
+            INSERT INTO technician_profiles (
+              user_id, workshop_name, experience_years, city, service_area_limit, specializations, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          `, [
+            userId,
+            profile.workshopName,
+            profile.experienceYears,
+            profile.city,
+            profile.serviceAreaLimit,
+            profile.specializations,
+            now
+          ]);
+        }
+      });
     } catch (error) {
       if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
         throw new AuthError(409, 'An account already exists with that email, username, or phone number.');
       }
       throw error;
     }
+
+    createVerificationSession(userId, res);
+    const user = await first('SELECT * FROM users WHERE id = ?', [userId]);
+    sendJson(res, 201, {
+      message: 'Account created. Verify your email address and mobile number before continuing.',
+      ...await registrationStatus(user)
+    });
   }
 
-  async function deliverRegistrationCode(input, code, userId, emailFrom) {
+  async function sendVerificationCode(req, res) {
+    rateLimit(req, 'verification-send', 20, 15 * 60 * 1000);
+    const body = await readJson(req);
+    const channel = typeof body.channel === 'string' ? body.channel.trim().toLowerCase() : '';
+    if (!['email', 'phone'].includes(channel)) throw new AuthError(400, 'Choose email or mobile verification.');
+
+    const user = await getVerificationUser(req);
+    if (!user) throw new AuthError(401, 'Your verification session expired. Sign in again to continue.');
+    if (user[`${channel}_verified`] === 1) throw new AuthError(409, `Your ${channel} is already verified.`);
+
+    const table = getVerificationTable(channel);
+    const previous = await first(`SELECT sent_at FROM ${table} WHERE user_id = ?`, [user.id]);
+    if (previous && Date.now() - previous.sent_at < RESEND_DELAY_MS) {
+      const waitSeconds = Math.max(1, Math.ceil((previous.sent_at + RESEND_DELAY_MS - Date.now()) / 1000));
+      throw new AuthError(429, `Please wait ${waitSeconds} seconds before requesting another code.`);
+    }
+
+    const code = channel === 'email' ? String(randomInt(100000, 1000000)) : null;
+    const now = Date.now();
+    await execute(`
+      INSERT INTO ${table} (user_id, code_hash, expires_at, attempts, sent_at)
+      VALUES (?, ?, ?, 0, ?)
+      ON CONFLICT(user_id) DO UPDATE SET
+        code_hash = excluded.code_hash,
+        expires_at = excluded.expires_at,
+        attempts = 0,
+        sent_at = excluded.sent_at
+    `, [user.id, hashVerificationCode(code || randomBytes(32).toString('hex')), now + VERIFICATION_DURATION_MS, now]);
+
     try {
-      if (input.verificationChannel === 'email') {
-        await sendVerificationEmail(input.email, code, emailFrom);
+      if (channel === 'email') {
+        await sendVerificationEmail(user.email, code, getSmtpTransport().from);
       } else {
-        await sendSms(input.phoneE164, code);
+        await sendSms(`+${user.phone}`, 'verification');
       }
     } catch (error) {
-      await execute('DELETE FROM email_verification_codes WHERE user_id = ?', [userId]);
-      await execute('DELETE FROM phone_verification_codes WHERE user_id = ?', [userId]);
-      console.error(`${input.verificationChannel} verification delivery failed:`, error.code || error.message);
+      await execute(`DELETE FROM ${table} WHERE user_id = ?`, [user.id]);
+      console.error(`${channel} verification delivery failed:`, error.code || error.message);
       if (error instanceof AuthError) throw error;
-      throw new AuthError(503, `We could not send the verification code by ${input.verificationChannel}. Check the provider settings and try again.`);
+      throw new AuthError(503, `We could not send the ${channel === 'phone' ? 'SMS' : 'email'} verification code. Check the provider settings and try again.`);
     }
-  }
-
-  async function register(req, res) {
-    const body = await readJson(req);
-    const input = normalizeRegistration(body);
-    const emailFrom = input.verificationChannel === 'email' ? getSmtpTransport().from : null;
-    const verificationTable = input.verificationChannel === 'email'
-      ? 'email_verification_codes'
-      : 'phone_verification_codes';
-    const pending = await getPendingRegistration(input, res);
-    if (!pending) return;
-    const { existing } = pending;
-
-    rateLimit(req, 'register', 5, 15 * 60 * 1000);
-    const { hash: passwordHash, salt: passwordSalt } = await hashPassword(input.password);
-    const now = Date.now();
-    const userId = existing?.id || randomBytes(16).toString('hex');
-    const isTechnician = input.role === 'mechanic' || input.role === 'electrician';
-    const registrationId = isTechnician
-      ? (existing?.registration_id || generateRegistrationId(database, input.role))
-      : null;
-    const code = String(randomInt(100000, 1000000));
-
-    persistPendingRegistration({
-      existing,
-      input,
-      passwordHash,
-      passwordSalt,
-      userId,
-      registrationId,
-      code,
-      now,
-      verificationTable
-    });
-    await deliverRegistrationCode(input, code, userId, emailFrom);
 
     sendJson(res, 202, {
-      message: `Verification code sent by ${input.verificationChannel}. Enter it to finish creating your account.`,
-      email: input.email,
-      verificationChannel: input.verificationChannel,
-      expiresInSeconds: Math.floor(VERIFICATION_DURATION_MS / 1000)
+      message: `Verification code sent to your ${channel === 'phone' ? 'mobile number' : 'email address'}. It expires in 5 minutes.`,
+      channel,
+      expiresInSeconds: Math.floor(VERIFICATION_DURATION_MS / 1000),
+      resendAvailableInSeconds: Math.floor(RESEND_DELAY_MS / 1000)
     });
+  }
+
+  async function verifyChallenge(user, channel, code) {
+    const table = getVerificationTable(channel);
+    const challenge = await first(`SELECT * FROM ${table} WHERE user_id = ?`, [user.id]);
+    if (!challenge) throw new AuthError(400, 'Request a new verification code first.');
+    if (challenge.expires_at <= Date.now()) {
+      await execute(`DELETE FROM ${table} WHERE user_id = ?`, [user.id]);
+      throw new AuthError(400, 'That verification code expired. Request a new code.');
+    }
+    if (challenge.attempts >= MAX_VERIFICATION_ATTEMPTS) {
+      throw new AuthError(429, 'Too many incorrect codes. Request a new verification code.');
+    }
+    const codeMatches = channel === 'phone'
+      ? await verifySms(`+${user.phone}`, code)
+      : safeEqualHex(hashVerificationCode(code), challenge.code_hash);
+    if (!codeMatches) {
+      const attempts = challenge.attempts + 1;
+      if (attempts >= MAX_VERIFICATION_ATTEMPTS) {
+        await execute(`UPDATE ${table} SET attempts = ? WHERE user_id = ?`, [attempts, user.id]);
+        throw new AuthError(429, 'Too many incorrect codes. Request a new verification code.');
+      }
+      await execute(`UPDATE ${table} SET attempts = ? WHERE user_id = ?`, [attempts, user.id]);
+      throw new AuthError(400, `The ${channel === 'phone' ? 'SMS' : 'email'} code is incorrect. ${MAX_VERIFICATION_ATTEMPTS - attempts} attempts remain.`);
+    }
+
+    transaction(() => {
+      execute(`UPDATE users SET ${channel}_verified = 1 WHERE id = ?`, [user.id]);
+      execute(`
+        UPDATE users SET registration_verified =
+          CASE WHEN email_verified = 1 AND phone_verified = 1 THEN 1 ELSE 0 END
+        WHERE id = ?
+      `, [user.id]);
+      execute(`DELETE FROM ${table} WHERE user_id = ?`, [user.id]);
+    });
+    return first('SELECT * FROM users WHERE id = ?', [user.id]);
   }
 
   async function verifyRegistration(req, res, forcedChannel = null) {
-    rateLimit(req, 'verify', 10, 15 * 60 * 1000);
+    rateLimit(req, 'verification-check', 20, 15 * 60 * 1000);
     const body = await readJson(req);
-    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const channel = forcedChannel || (typeof body.channel === 'string'
+      ? body.channel.trim().toLowerCase()
+      : typeof body.verificationChannel === 'string' ? body.verificationChannel.trim().toLowerCase() : '');
     const code = typeof body.code === 'string' ? body.code.trim() : '';
-    const channel = forcedChannel || (typeof body.verificationChannel === 'string'
-      ? body.verificationChannel.trim().toLowerCase()
-      : 'email');
-    if (!isValidEmail(email) || !isValidCode(code) || !['email', 'phone'].includes(channel)) {
-      throw new AuthError(400, 'Enter a valid email address, verification channel, and six-digit code.');
+    if (!['email', 'phone'].includes(channel) || !isValidCode(code)) {
+      throw new AuthError(400, 'Choose a verification method and enter its six-digit code.');
     }
-
-    const user = await first('SELECT * FROM users WHERE email = ? AND registration_verified = 0', [email]);
-    const verificationTable = channel === 'email' ? 'email_verification_codes' : 'phone_verification_codes';
-    const verification = user && user.verification_channel === channel && await first(
-      `SELECT * FROM ${verificationTable} WHERE user_id = ?`,
-      [user.id]
-    );
-
-    if (!user || !verification) throw new AuthError(400, 'The verification code is invalid or expired.');
-    if (verification.expires_at <= Date.now()) {
-      await execute(`DELETE FROM ${verificationTable} WHERE user_id = ?`, [user.id]);
-      throw new AuthError(400, 'The verification code is invalid or expired. Request a new code.');
+    const user = await getVerificationUser(req);
+    if (!user) throw new AuthError(401, 'Your verification session expired. Sign in again to continue.');
+    if (body.email && body.email.trim().toLowerCase() !== user.email) {
+      throw new AuthError(403, 'The email does not match your verification session.');
     }
-    if (verification.attempts >= MAX_VERIFICATION_ATTEMPTS) {
-      await execute(`DELETE FROM ${verificationTable} WHERE user_id = ?`, [user.id]);
-      throw new AuthError(429, 'Too many incorrect codes. Request a new verification code.');
+    if (user[`${channel}_verified`] === 1) throw new AuthError(409, `Your ${channel} is already verified.`);
+    const updatedUser = await verifyChallenge(user, channel, code);
+    sendJson(res, 200, await registrationStatus(updatedUser));
+  }
+
+  async function completeRegistrationVerification(req, res) {
+    const user = await getVerificationUser(req);
+    if (!user) throw new AuthError(401, 'Your verification session expired. Sign in again to continue.');
+    const current = await first('SELECT * FROM users WHERE id = ?', [user.id]);
+    if (!userHasBothVerifications(current) || current.registration_verified !== 1) {
+      throw new AuthError(403, 'Verify both your email address and mobile number before continuing.');
     }
-
-    const candidateHash = hashVerificationCode(code);
-    if (!safeEqualHex(candidateHash, verification.code_hash)) {
-      await execute(`UPDATE ${verificationTable} SET attempts = attempts + 1 WHERE user_id = ?`, [user.id]);
-      throw new AuthError(400, 'The verification code is invalid or expired.');
-    }
-
-    const verifiedUser = transaction(() => {
-      const current = first('SELECT * FROM users WHERE id = ?', [user.id]);
-      const isTechnician = current?.role === 'mechanic' || current?.role === 'electrician';
-      const regId = isTechnician
-        ? (current.registration_id || generateRegistrationId(database, current.role))
-        : null;
-      execute(`
-        UPDATE users SET
-          email_verified = CASE WHEN ? = 'email' THEN 1 ELSE email_verified END,
-          phone_verified = CASE WHEN ? = 'phone' THEN 1 ELSE phone_verified END,
-          registration_verified = 1,
-          registration_id = ?
-        WHERE id = ?
-      `, [channel, channel, regId, user.id]);
-      execute('DELETE FROM email_verification_codes WHERE user_id = ?', [user.id]);
-      execute('DELETE FROM phone_verification_codes WHERE user_id = ?', [user.id]);
-      return first('SELECT * FROM users WHERE id = ?', [user.id]);
-    });
-
+    execute('DELETE FROM verification_sessions WHERE user_id = ?', [user.id]);
     createSession(user.id, res);
-    sendJson(res, 200, { user: safeUser(verifiedUser), registrationId: verifiedUser.registration_id });
+    clearVerificationCookie(res);
+    sendJson(res, 200, { user: safeUser(current) });
+  }
+
+  async function verificationStatus(req, res) {
+    const user = await getVerificationUser(req);
+    if (!user) throw new AuthError(401, 'Your verification session expired. Sign in again to continue.');
+    sendJson(res, 200, await registrationStatus(user));
+  }
+
+  async function changePendingContact(req, res) {
+    rateLimit(req, 'pending-contact-change', 5, 15 * 60 * 1000);
+    const user = await getVerificationUser(req);
+    if (!user) throw new AuthError(401, 'Your verification session expired. Sign in again to continue.');
+    const body = await readJson(req);
+    const channel = typeof body.channel === 'string' ? body.channel.trim().toLowerCase() : '';
+    if (!['email', 'phone'].includes(channel)) throw new AuthError(400, 'Choose email or mobile number.');
+    if (user[`${channel}_verified`] === 1) {
+      throw new AuthError(409, `Your verified ${channel} cannot be changed in this verification step.`);
+    }
+
+    let value;
+    if (channel === 'email') {
+      value = typeof body.value === 'string' ? body.value.trim().toLowerCase() : '';
+      if (!isValidEmail(value)) throw new AuthError(400, 'Enter a valid email address.');
+    } else {
+      const rawPhone = typeof body.value === 'string' ? body.value.trim() : '';
+      const phoneE164 = rawPhone.replace(/[\s().-]/g, '');
+      if (!/^\+[1-9]\d{7,14}$/.test(phoneE164)) {
+        throw new AuthError(400, 'Enter a mobile number with its + country code.');
+      }
+      value = phoneE164.replace(/\D/g, '');
+    }
+    if (value === user[channel === 'email' ? 'email' : 'phone']) {
+      throw new AuthError(409, `That ${channel} is already registered.`);
+    }
+
+    const duplicate = await first(`
+      SELECT id FROM users WHERE id != ? AND ${channel} = ?
+    `, [user.id, value]);
+    if (duplicate) throw new AuthError(409, `That ${channel === 'email' ? 'email address' : 'mobile number'} is already in use.`);
+
+    const table = getVerificationTable(channel);
+    try {
+      transaction(() => {
+        execute(`UPDATE users SET ${channel} = ? WHERE id = ?`, [value, user.id]);
+        execute(`DELETE FROM ${table} WHERE user_id = ?`, [user.id]);
+      });
+    } catch (error) {
+      if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+        throw new AuthError(409, `That ${channel === 'email' ? 'email address' : 'mobile number'} is already in use.`);
+      }
+      throw error;
+    }
+    const updatedUser = await first('SELECT * FROM users WHERE id = ?', [user.id]);
+    sendJson(res, 200, await registrationStatus(updatedUser));
   }
 
   async function verifyEmail(req, res) {
@@ -848,41 +1001,41 @@ function createAuthService({
 
     const isEmail = identifier.includes('@');
     const isRegId = /^VME-(MECH|ELEC)-\d+$/i.test(identifier);
-    const normalizedIdentifier = isEmail
-      ? identifier.toLowerCase()
-      : identifier.replace(/\D/g, '');
+    const normalizedIdentifier = isEmail ? identifier.toLowerCase() : identifier.replace(/\D/g, '');
+    const user = await first(`
+      SELECT * FROM users
+      WHERE (email = ? OR phone = ? OR UPPER(registration_id) = UPPER(?) OR LOWER(username) = LOWER(?))
+    `, [
+      isEmail ? normalizedIdentifier : '',
+      isEmail || isRegId ? '' : normalizedIdentifier,
+      isRegId ? identifier : '',
+      identifier
+    ]);
 
-    let user;
-    if (isRegId) {
-      user = await first(`
-        SELECT * FROM users
-        WHERE UPPER(registration_id) = UPPER(?) AND registration_verified = 1
-      `, [identifier]);
-    } else if (isEmail) {
-      user = await first(`
-        SELECT * FROM users
-        WHERE email = ? AND registration_verified = 1
-      `, [normalizedIdentifier]);
-    } else {
-      user = await first(`
-        SELECT * FROM users
-        WHERE (
-          phone = ?
-          OR UPPER(registration_id) = UPPER(?)
-          OR LOWER(username) = LOWER(?)
-        ) AND registration_verified = 1
-      `, [normalizedIdentifier, identifier, identifier.toLowerCase()]);
-    }
-
-    const salt = user ? Buffer.from(user.password_salt, 'hex') : Buffer.alloc(PASSWORD_SALT_BYTES);
-    const candidateHash = await hashPassword(password, salt);
-    if (!user || !safeEqualHex(candidateHash.hash, user.password_hash)) {
+    if (!await verifyPassword(password, user, dummyBcryptHash)) {
       throw new AuthError(401, 'Invalid registration ID, email/phone, or password.');
     }
     if (requestedRole && requestedRole !== user.role) {
       throw new AuthError(403, 'That account does not have the selected role.');
     }
 
+    if (!userHasBothVerifications(user)) {
+      execute('DELETE FROM verification_sessions WHERE user_id = ?', [user.id]);
+      createVerificationSession(user.id, res);
+      sendJson(res, 200, {
+        verificationRequired: true,
+        message: 'Verify both registered contact methods to sign in.',
+        ...await registrationStatus(user)
+      });
+      return;
+    }
+
+    if (user.password_algorithm !== 'bcrypt') {
+      const upgraded = await hashPassword(password);
+      await execute(`
+        UPDATE users SET password_hash = ?, password_salt = ?, password_algorithm = ? WHERE id = ?
+      `, [upgraded.hash, upgraded.salt, upgraded.algorithm, user.id]);
+    }
     createSession(user.id, res, rememberMe);
     sendJson(res, 200, { user: safeUser(user) });
   }
@@ -894,21 +1047,30 @@ function createAuthService({
       await execute('DELETE FROM auth_sessions WHERE token_hash = ?', [tokenHash]);
     }
 
+    const verificationToken = getCookie(req, VERIFICATION_COOKIE);
+    if (verificationToken && verificationToken.length <= 128) {
+      await execute('DELETE FROM verification_sessions WHERE token_hash = ?', [
+        createHash('sha256').update(verificationToken).digest('hex')
+      ]);
+    }
+
     clearSessionCookie(res);
+    clearVerificationCookie(res);
     sendJson(res, 200, { message: 'You have been signed out.' });
   }
 
-  async function sendPasswordResetForUser(user, email) {
-    const channel = user.verification_channel || 'email';
-    const channelVerified = channel === 'phone' ? user.phone_verified === 1 : user.email_verified === 1;
-    if (!channelVerified) return;
+  async function sendPasswordResetForUser(user, channel) {
+    if (user[`${channel}_verified`] !== 1) return;
 
     const previousCode = await first(`
       SELECT sent_at FROM password_reset_codes WHERE user_id = ?
     `, [user.id]);
-    if (previousCode && Date.now() - previousCode.sent_at < RESEND_DELAY_MS) return;
+    if (previousCode && Date.now() - previousCode.sent_at < RESEND_DELAY_MS) {
+      const waitSeconds = Math.ceil((previousCode.sent_at + RESEND_DELAY_MS - Date.now()) / 1000);
+      throw new AuthError(429, `Please wait ${waitSeconds} seconds before requesting another reset code.`);
+    }
 
-    const code = String(randomInt(100000, 1000000));
+    const code = channel === 'email' ? String(randomInt(100000, 1000000)) : null;
     const now = Date.now();
     await execute(`
       INSERT INTO password_reset_codes (user_id, code_hash, channel, expires_at, attempts, sent_at)
@@ -919,13 +1081,13 @@ function createAuthService({
         expires_at = excluded.expires_at,
         attempts = 0,
         sent_at = excluded.sent_at
-    `, [user.id, hashVerificationCode(code), channel, now + VERIFICATION_DURATION_MS, now]);
+    `, [user.id, hashVerificationCode(code || randomBytes(32).toString('hex')), channel, now + PASSWORD_RESET_DURATION_MS, now]);
 
     try {
       if (channel === 'phone') {
-        await sendSms(`+${user.phone}`, code, 'password reset');
+        await sendSms(`+${user.phone}`, 'password reset');
       } else {
-        await sendPasswordResetEmail(email, code, getSmtpTransport().from);
+        await sendPasswordResetEmail(user.email, code, getSmtpTransport().from);
       }
     } catch (error) {
       await execute('DELETE FROM password_reset_codes WHERE user_id = ?', [user.id]);
@@ -938,38 +1100,55 @@ function createAuthService({
   async function requestPasswordReset(req, res) {
     rateLimit(req, 'password-reset-request', 5, 15 * 60 * 1000);
     const body = await readJson(req);
-    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-    if (!isValidEmail(email)) {
-      throw new AuthError(400, 'Enter a valid email address.');
+    const identifier = typeof (body.emailOrPhone || body.email) === 'string'
+      ? String(body.emailOrPhone || body.email).trim()
+      : '';
+    const channel = identifier.includes('@') ? 'email' : 'phone';
+    const normalizedEmail = identifier.toLowerCase();
+    const normalizedPhone = identifier.replace(/\D/g, '');
+    if (!identifier || (channel === 'email' && !isValidEmail(normalizedEmail)) ||
+        (channel === 'phone' && !/^\d{8,15}$/.test(normalizedPhone))) {
+      throw new AuthError(400, 'Enter a valid email address or mobile number.');
     }
 
-    const user = await first('SELECT * FROM users WHERE email = ? AND registration_verified = 1', [email]);
-    if (user) await sendPasswordResetForUser(user, email);
+    const user = await first(
+      `SELECT * FROM users WHERE ${channel === 'email' ? 'email = ?' : 'phone = ?'}`,
+      [channel === 'email' ? normalizedEmail : normalizedPhone]
+    );
+    if (user?.[`${channel}_verified`] === 1) await sendPasswordResetForUser(user, channel);
     sendJson(res, 202, {
-      message: 'If a verified account exists for this email, a password reset code has been sent.'
+      message: `If a verified account exists for this ${channel === 'email' ? 'email address' : 'mobile number'}, a reset code has been sent.`
     });
   }
 
   async function completePasswordReset(req, res) {
     rateLimit(req, 'password-reset-complete', 10, 15 * 60 * 1000);
     const body = await readJson(req);
-    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const identifier = typeof (body.emailOrPhone || body.email) === 'string'
+      ? String(body.emailOrPhone || body.email).trim()
+      : '';
+    const channel = identifier.includes('@') ? 'email' : 'phone';
+    const normalizedIdentifier = channel === 'email' ? identifier.toLowerCase() : identifier.replace(/\D/g, '');
     const code = typeof body.code === 'string' ? body.code.trim() : '';
     const password = typeof body.password === 'string' ? body.password : '';
 
-    if (!isValidEmail(email) || !isValidCode(code)) {
-      throw new AuthError(400, 'Enter a valid email address and six-digit reset code.');
+    if ((channel === 'email' && !isValidEmail(normalizedIdentifier)) ||
+        (channel === 'phone' && !/^\d{8,15}$/.test(normalizedIdentifier)) || !isValidCode(code)) {
+      throw new AuthError(400, 'Enter a valid email/mobile number and six-digit reset code.');
     }
     if (password.length < 12 || password.length > 128) {
       throw new AuthError(400, 'Password must be between 12 and 128 characters.');
     }
 
-    const user = await first('SELECT * FROM users WHERE email = ? AND registration_verified = 1', [email]);
+    const user = await first(
+      `SELECT * FROM users WHERE ${channel === 'email' ? 'email = ?' : 'phone = ?'}`,
+      [normalizedIdentifier]
+    );
     const reset = user && await first(`
       SELECT * FROM password_reset_codes WHERE user_id = ?
     `, [user.id]);
 
-    if (!user || !reset || reset.channel !== user.verification_channel) {
+    if (!user || user[`${channel}_verified`] !== 1 || !reset || reset.channel !== channel) {
       throw new AuthError(400, 'The reset code is invalid or expired.');
     }
     if (reset.expires_at <= Date.now()) {
@@ -977,25 +1156,199 @@ function createAuthService({
       throw new AuthError(400, 'The reset code is invalid or expired. Request a new code.');
     }
     if (reset.attempts >= MAX_VERIFICATION_ATTEMPTS) {
-      await execute('DELETE FROM password_reset_codes WHERE user_id = ?', [user.id]);
       throw new AuthError(429, 'Too many incorrect codes. Request a new reset code.');
     }
-    if (!safeEqualHex(hashVerificationCode(code), reset.code_hash)) {
-      await execute('UPDATE password_reset_codes SET attempts = attempts + 1 WHERE user_id = ?', [user.id]);
+    const codeMatches = channel === 'phone'
+      ? await verifySms(`+${user.phone}`, code)
+      : safeEqualHex(hashVerificationCode(code), reset.code_hash);
+    if (!codeMatches) {
+      const attempts = reset.attempts + 1;
+      await execute('UPDATE password_reset_codes SET attempts = ? WHERE user_id = ?', [attempts, user.id]);
+      if (attempts >= MAX_VERIFICATION_ATTEMPTS) {
+        throw new AuthError(429, 'Too many incorrect codes. Request a new reset code.');
+      }
       throw new AuthError(400, 'The reset code is invalid or expired.');
     }
 
-    const { hash, salt } = await hashPassword(password);
+    const { hash, salt, algorithm } = await hashPassword(password);
     transaction(() => {
       execute(`
-        UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?
-      `, [hash, salt, user.id]);
+        UPDATE users SET password_hash = ?, password_salt = ?, password_algorithm = ? WHERE id = ?
+      `, [hash, salt, algorithm, user.id]);
       execute('DELETE FROM password_reset_codes WHERE user_id = ?', [user.id]);
       execute('DELETE FROM auth_sessions WHERE user_id = ?', [user.id]);
+      execute('DELETE FROM verification_sessions WHERE user_id = ?', [user.id]);
     });
 
     clearSessionCookie(res);
+    clearVerificationCookie(res);
     sendJson(res, 200, { message: 'Password updated. Sign in using your new password.' });
+  }
+
+  async function getSecurityStatus(req, res) {
+    const user = await getSessionUser(req);
+    if (!user) throw new AuthError(401, 'You are not signed in.');
+    const pending = await first('SELECT channel, contact_value FROM contact_verification_changes WHERE user_id = ?', [user.id]);
+    sendJson(res, 200, {
+      user: safeUser(user),
+      pendingContact: pending ? { channel: pending.channel, value: pending.contact_value } : null
+    });
+  }
+
+  async function changeContact(req, res) {
+    rateLimit(req, 'contact-change', 5, 15 * 60 * 1000);
+    const user = await getSessionUser(req);
+    if (!user) throw new AuthError(401, 'Sign in to update account contact details.');
+    const body = await readJson(req);
+    const channel = typeof body.channel === 'string' ? body.channel.trim().toLowerCase() : '';
+    if (!['email', 'phone'].includes(channel)) throw new AuthError(400, 'Choose email or mobile number.');
+
+    let value;
+    if (channel === 'email') {
+      value = typeof body.value === 'string' ? body.value.trim().toLowerCase() : '';
+      if (!isValidEmail(value)) throw new AuthError(400, 'Enter a valid email address.');
+      if (value === user.email) throw new AuthError(409, 'That email address is already on your account.');
+    } else {
+      const rawPhone = typeof body.value === 'string' ? body.value.trim() : '';
+      const phoneE164 = rawPhone.replace(/[\s().-]/g, '');
+      if (!/^\+[1-9]\d{7,14}$/.test(phoneE164)) {
+        throw new AuthError(400, 'Enter a mobile number with its + country code, such as +91 98765 43210.');
+      }
+      value = phoneE164.replace(/\D/g, '');
+      if (value === user.phone) throw new AuthError(409, 'That mobile number is already on your account.');
+    }
+
+    const pending = await first('SELECT channel, contact_value FROM contact_verification_changes WHERE user_id = ?', [user.id]);
+    if (pending && (pending.channel !== channel || pending.contact_value !== value)) {
+      throw new AuthError(409, 'Finish or cancel your current contact verification before starting another change.');
+    }
+    const existing = await first(`
+      SELECT id FROM users
+      WHERE id != ? AND (
+        ${channel === 'email' ? 'email = ? COLLATE NOCASE OR pending_email = ? COLLATE NOCASE' : 'phone = ? OR pending_phone = ?'}
+      )
+    `, [user.id, value, value]);
+    if (existing) throw new AuthError(409, `That ${channel === 'email' ? 'email address' : 'mobile number'} is already in use.`);
+
+    const table = getVerificationTable(channel);
+    const previous = await first(`SELECT sent_at FROM ${table} WHERE user_id = ?`, [user.id]);
+    if (previous && Date.now() - previous.sent_at < RESEND_DELAY_MS) {
+      const waitSeconds = Math.ceil((previous.sent_at + RESEND_DELAY_MS - Date.now()) / 1000);
+      throw new AuthError(429, `Please wait ${waitSeconds} seconds before requesting another code.`);
+    }
+
+    transaction(() => {
+      execute(`
+        INSERT INTO contact_verification_changes (user_id, channel, contact_value, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET channel = excluded.channel, contact_value = excluded.contact_value, created_at = excluded.created_at
+      `, [user.id, channel, value, Date.now()]);
+      execute(`UPDATE users SET pending_${channel} = ? WHERE id = ?`, [value, user.id]);
+    });
+
+    const code = channel === 'email' ? String(randomInt(100000, 1000000)) : null;
+    const now = Date.now();
+    await execute(`
+      INSERT INTO ${table} (user_id, code_hash, expires_at, attempts, sent_at)
+      VALUES (?, ?, ?, 0, ?)
+      ON CONFLICT(user_id) DO UPDATE SET code_hash = excluded.code_hash,
+        expires_at = excluded.expires_at, attempts = 0, sent_at = excluded.sent_at
+    `, [user.id, hashVerificationCode(code || randomBytes(32).toString('hex')), now + VERIFICATION_DURATION_MS, now]);
+
+    try {
+      if (channel === 'email') await sendVerificationEmail(value, code, getSmtpTransport().from);
+      else await sendSms(`+${value}`, 'contact verification');
+    } catch (error) {
+      transaction(() => {
+        execute(`DELETE FROM ${table} WHERE user_id = ?`, [user.id]);
+        execute('DELETE FROM contact_verification_changes WHERE user_id = ?', [user.id]);
+        execute(`UPDATE users SET pending_${channel} = NULL WHERE id = ?`, [user.id]);
+      });
+      console.error(`Contact ${channel} verification delivery failed:`, error.code || error.message);
+      if (error instanceof AuthError) throw error;
+      throw new AuthError(503, `We could not send the ${channel === 'phone' ? 'SMS' : 'email'} verification code.`);
+    }
+
+    sendJson(res, 202, {
+      message: `A verification code was sent to the new ${channel === 'phone' ? 'mobile number' : 'email address'}.`,
+      channel,
+      expiresInSeconds: Math.floor(VERIFICATION_DURATION_MS / 1000),
+      resendAvailableInSeconds: Math.floor(RESEND_DELAY_MS / 1000)
+    });
+  }
+
+  async function verifyContactChange(req, res) {
+    rateLimit(req, 'contact-verify', 10, 15 * 60 * 1000);
+    const user = await getSessionUser(req);
+    if (!user) throw new AuthError(401, 'Sign in to verify updated contact details.');
+    const body = await readJson(req);
+    const channel = typeof body.channel === 'string' ? body.channel.trim().toLowerCase() : '';
+    const code = typeof body.code === 'string' ? body.code.trim() : '';
+    if (!['email', 'phone'].includes(channel) || !isValidCode(code)) {
+      throw new AuthError(400, 'Choose a verification method and enter its six-digit code.');
+    }
+
+    const pending = await first('SELECT channel, contact_value FROM contact_verification_changes WHERE user_id = ?', [user.id]);
+    if (!pending || pending.channel !== channel) throw new AuthError(400, 'No matching contact change is awaiting verification.');
+    const table = getVerificationTable(channel);
+    const challenge = await first(`SELECT * FROM ${table} WHERE user_id = ?`, [user.id]);
+    if (!challenge || challenge.expires_at <= Date.now()) {
+      await execute(`DELETE FROM ${table} WHERE user_id = ?`, [user.id]);
+      throw new AuthError(400, 'That code expired. Request a new code.');
+    }
+    if (challenge.attempts >= MAX_VERIFICATION_ATTEMPTS) {
+      throw new AuthError(429, 'Too many incorrect codes. Request a new code.');
+    }
+    const codeMatches = channel === 'phone'
+      ? await verifySms(`+${pending.contact_value}`, code)
+      : safeEqualHex(hashVerificationCode(code), challenge.code_hash);
+    if (!codeMatches) {
+      const attempts = challenge.attempts + 1;
+      if (attempts >= MAX_VERIFICATION_ATTEMPTS) {
+        await execute(`UPDATE ${table} SET attempts = ? WHERE user_id = ?`, [attempts, user.id]);
+        throw new AuthError(429, 'Too many incorrect codes. Request a new code.');
+      }
+      await execute(`UPDATE ${table} SET attempts = ? WHERE user_id = ?`, [attempts, user.id]);
+      throw new AuthError(400, `The code is incorrect. ${MAX_VERIFICATION_ATTEMPTS - attempts} attempts remain.`);
+    }
+
+    try {
+      transaction(() => {
+        execute(`
+          UPDATE users SET ${channel} = ?, pending_${channel} = NULL, ${channel}_verified = 1
+          WHERE id = ?
+        `, [pending.contact_value, user.id]);
+        execute('DELETE FROM contact_verification_changes WHERE user_id = ?', [user.id]);
+        execute(`DELETE FROM ${table} WHERE user_id = ?`, [user.id]);
+      });
+    } catch (error) {
+      if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+        throw new AuthError(409, `That ${channel === 'email' ? 'email address' : 'mobile number'} is already in use.`);
+      }
+      throw error;
+    }
+
+    const updatedUser = await first('SELECT * FROM users WHERE id = ?', [user.id]);
+    sendJson(res, 200, {
+      message: `${channel === 'email' ? 'Email address' : 'Mobile number'} updated and verified.`,
+      user: safeUser(updatedUser),
+      pendingContact: null
+    });
+  }
+
+  async function cancelContactChange(req, res) {
+    const user = await getSessionUser(req);
+    if (!user) throw new AuthError(401, 'Sign in to cancel a contact change.');
+    const pending = await first('SELECT channel FROM contact_verification_changes WHERE user_id = ?', [user.id]);
+    if (pending) {
+      const table = getVerificationTable(pending.channel);
+      transaction(() => {
+        execute(`DELETE FROM ${table} WHERE user_id = ?`, [user.id]);
+        execute('DELETE FROM contact_verification_changes WHERE user_id = ?', [user.id]);
+        execute(`UPDATE users SET pending_${pending.channel} = NULL WHERE id = ?`, [user.id]);
+      });
+    }
+    sendJson(res, 200, { message: 'Pending contact change cancelled.' });
   }
 
   async function listNearbyTechnicians(req, res, requestUrl) {
@@ -1263,6 +1616,16 @@ function createAuthService({
       return;
     }
 
+    if (route === '/api/auth/verification/status' && req.method === 'GET') {
+      await verificationStatus(req, res);
+      return;
+    }
+
+    if (route === '/api/auth/security' && req.method === 'GET') {
+      await getSecurityStatus(req, res);
+      return;
+    }
+
     if (route === '/api/technicians' && req.method === 'GET') {
       await listNearbyTechnicians(req, res, requestUrl);
       return;
@@ -1275,10 +1638,17 @@ function createAuthService({
       '/api/auth/register',
       '/api/auth/verify-registration',
       '/api/auth/verify-email',
+      '/api/auth/verification/send',
+      '/api/auth/verification/verify',
+      '/api/auth/verification/complete',
+      '/api/auth/verification/contact',
       '/api/auth/login',
       '/api/auth/logout',
       '/api/auth/password-reset/request',
       '/api/auth/password-reset/complete',
+      '/api/auth/contact/change',
+      '/api/auth/contact/verify',
+      '/api/auth/contact/cancel',
       '/api/bookings'
     ]);
 
@@ -1301,10 +1671,17 @@ function createAuthService({
       '/api/auth/register': register,
       '/api/auth/verify-registration': (request, response) => verifyRegistration(request, response),
       '/api/auth/verify-email': verifyEmail,
+      '/api/auth/verification/send': sendVerificationCode,
+      '/api/auth/verification/verify': (request, response) => verifyRegistration(request, response),
+      '/api/auth/verification/complete': completeRegistrationVerification,
+      '/api/auth/verification/contact': changePendingContact,
       '/api/auth/login': login,
       '/api/auth/logout': logout,
       '/api/auth/password-reset/request': requestPasswordReset,
       '/api/auth/password-reset/complete': completePasswordReset,
+      '/api/auth/contact/change': changeContact,
+      '/api/auth/contact/verify': verifyContactChange,
+      '/api/auth/contact/cancel': cancelContactChange,
       '/api/bookings': createBooking
     };
 
