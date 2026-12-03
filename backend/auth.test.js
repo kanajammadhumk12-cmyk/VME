@@ -245,6 +245,14 @@ test('authentication registration, verification, sessions, and password reset', 
     });
     assert.equal(verifiedElectrician.response.status, 200);
     assert.match(verifiedElectrician.body.user.registrationId, /^VME-ELEC-\d+$/);
+    const electricianCookie = verifiedElectrician.response.headers.get('set-cookie').split(';')[0];
+
+    const customerSession = await request('/api/auth/me', undefined, { method: 'GET', cookie: initialCookie });
+    const mechanicSession = await request('/api/auth/me', undefined, { method: 'GET', cookie: mechanicCookie });
+    const electricianSession = await request('/api/auth/me', undefined, { method: 'GET', cookie: electricianCookie });
+    assert.equal(customerSession.body.user.role, 'customer');
+    assert.equal(mechanicSession.body.user.role, 'mechanic');
+    assert.equal(electricianSession.body.user.role, 'electrician');
 
     const database = new Database(process.env.VME_DB_PATH);
     try {
@@ -309,11 +317,92 @@ test('authentication registration, verification, sessions, and password reset', 
     assert.equal(nearbyElectricians.body.technicians[0].name, 'Nearby Electrician');
     assert.equal(nearbyElectricians.body.technicians[0].distanceKm, 0);
 
+    const bookingRequest = {
+      technicianId: verifiedMechanic.body.user.id,
+      technicianRole: 'mechanic',
+      vehicleType: 'bikes',
+      vehicleBrand: 'Honda',
+      vehicleModel: 'Shine',
+      registrationNumber: 'KA01AB1234',
+      serviceCategory: 'repair',
+      problemId: 'rp_brakes',
+      problemName: 'Brake noise or vibration',
+      issueType: null,
+      problemDescription: 'Front brake makes a grinding sound.',
+      location: 'MG Road, Bengaluru',
+      latitude: 12.9716,
+      longitude: 77.5946,
+      paymentMethod: 'upi_gpay',
+      complaintPhotos: [{ name: 'front-brake.webp', type: 'image/webp', size: 1024 }]
+    };
+    const anonymousBooking = await request('/api/bookings', bookingRequest);
+    assert.equal(anonymousBooking.response.status, 401);
+    const technicianBooking = await request('/api/bookings', bookingRequest, { cookie: mechanicCookie });
+    assert.equal(technicianBooking.response.status, 403);
+    const wrongTechnicianRole = await request('/api/bookings', {
+      ...bookingRequest,
+      technicianRole: 'electrician'
+    }, { cookie: initialCookie });
+    assert.equal(wrongTechnicianRole.response.status, 404);
+    const distantTechnician = await request('/api/bookings', {
+      ...bookingRequest,
+      latitude: 13.5
+    }, { cookie: initialCookie });
+    assert.equal(distantTechnician.response.status, 409);
+
+    const createdBooking = await request('/api/bookings', bookingRequest, { cookie: initialCookie });
+    assert.equal(createdBooking.response.status, 201);
+    assert.equal(createdBooking.body.booking.technician.id, verifiedMechanic.body.user.id);
+    assert.equal(createdBooking.body.booking.paymentStatus, 'demo_not_processed');
+
+    const mechanicBookings = await request('/api/technician/bookings', undefined, {
+      method: 'GET',
+      cookie: mechanicCookie
+    });
+    assert.equal(mechanicBookings.response.status, 200);
+    assert.equal(mechanicBookings.body.bookings.length, 1);
+    assert.equal(mechanicBookings.body.bookings[0].customer.name, 'Test User');
+    assert.equal(mechanicBookings.body.bookings[0].vehicle.model, 'Shine');
+    assert.equal(mechanicBookings.body.bookings[0].service.problemName, 'Brake noise or vibration');
+    assert.equal(mechanicBookings.body.bookings[0].complaintPhotos[0].name, 'front-brake.webp');
+
+    const otherTechnicianBookings = await request('/api/technician/bookings', undefined, {
+      method: 'GET',
+      cookie: electricianCookie
+    });
+    assert.equal(otherTechnicianBookings.response.status, 200);
+    assert.equal(otherTechnicianBookings.body.bookings.length, 0);
+    const customerTechnicianBookings = await request('/api/technician/bookings', undefined, {
+      method: 'GET',
+      cookie: initialCookie
+    });
+    assert.equal(customerTechnicianBookings.response.status, 403);
+
+    const storedBookingDatabase = new Database(process.env.VME_DB_PATH);
+    try {
+      const storedBooking = storedBookingDatabase.prepare(`
+        SELECT customer_id, technician_id, vehicle_brand, vehicle_model, payment_status
+        FROM bookings WHERE id = ?
+      `).get(createdBooking.body.booking.id);
+      assert.equal(storedBooking.customer_id, verified.body.user.id);
+      assert.equal(storedBooking.technician_id, verifiedMechanic.body.user.id);
+      assert.equal(storedBooking.vehicle_brand, 'Honda');
+      assert.equal(storedBooking.vehicle_model, 'Shine');
+      assert.equal(storedBooking.payment_status, 'demo_not_processed');
+    } finally {
+      storedBookingDatabase.close();
+    }
+
     const technicianDirectory = await request('/api/technicians?role=mechanic&lat=12.9716&lng=77.5946', undefined, {
       method: 'GET',
       cookie: mechanicCookie
     });
     assert.equal(technicianDirectory.response.status, 403);
+    const electricianDirectory = await request('/api/technicians?role=mechanic&lat=12.9716&lng=77.5946', undefined, {
+      method: 'GET',
+      cookie: electricianCookie
+    });
+    assert.equal(electricianDirectory.response.status, 403);
 
     const duplicatePhoneWithoutPlus = await request('/api/auth/register', {
       name: 'Third User',

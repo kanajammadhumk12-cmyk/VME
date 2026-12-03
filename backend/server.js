@@ -158,7 +158,10 @@ async function handleRequest(req, res) {
     return;
   }
 
-  if (requestUrl.pathname.startsWith('/api/auth/') || requestUrl.pathname === '/api/technicians') {
+  if (requestUrl.pathname.startsWith('/api/auth/') ||
+      requestUrl.pathname === '/api/technicians' ||
+      requestUrl.pathname === '/api/bookings' ||
+      requestUrl.pathname === '/api/technician/bookings') {
     await handleAuthRequest(req, res);
     return;
   }

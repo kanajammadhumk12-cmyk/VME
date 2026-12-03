@@ -21,7 +21,7 @@ When a customer selects an EV bike, scooter, or car in the booking wizard, VME s
 
 ## Complaint photos
 
-Every vehicle booking requires at least one clear complaint photo. Mobile browsers can open the rear camera directly; customers may instead choose up to five JPG, PNG, or WebP images, each no larger than 5 MB. VME previews the selected images and includes their names and attachment count in the demo active booking shared with the selected mechanic or electrician. Photo upload, server storage, and technician authorization are not implemented in this demo; browser-local previews are cleared when the page is refreshed.
+Every vehicle booking requires at least one clear complaint photo. Mobile browsers can open the rear camera directly; customers may instead choose up to five JPG, PNG, or WebP images, each no larger than 5 MB. VME previews the selected images and stores their names, MIME types, and sizes as booking metadata visible to the assigned mechanic or electrician. The image bytes themselves are not uploaded or stored; browser-local previews are cleared when the page is refreshed.
 
 ## Configure email
 
@@ -49,7 +49,9 @@ On first start, the backend creates the SQLite database and authentication table
 ## Authentication
 
 - Register with an email address, international-format phone number (including `+` and country code), account role, and password of at least 12 characters. Choose either email or SMS to receive the registration code.
+- Multiple customers, mechanics, and electricians can each create their own account in the shared SQLite database. Each account has one assigned role and its own server-side session; role selection at login must match the account. To use a different account in the same browser, sign out first.
 - Mechanic and electrician registrations must share a workshop location. Verified technicians appear by name and distance in customer searches within 25 km; their coordinates and contact details are not included in directory results.
+- Customers can select one of the registered nearby technicians and submit a booking. Booking details are saved to SQLite and appear in that technician's authenticated dashboard only.
 - Enter the one-time code sent through the selected channel to verify the account and sign in.
 - Sessions use random, server-stored tokens in HTTP-only, same-site cookies. “Remember me” keeps a session for seven days; otherwise it expires after 12 hours and the browser cookie is cleared when the browser session ends.
 - Password reset codes are sent to the account's verified registration channel, expire after ten minutes, and invalidate existing sessions when the password changes.

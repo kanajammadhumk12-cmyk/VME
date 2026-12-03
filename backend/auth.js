@@ -23,6 +23,10 @@ const MAX_BODY_BYTES = 16 * 1024;
 const PASSWORD_HASH_BYTES = 64;
 const PASSWORD_SALT_BYTES = 16;
 const VALID_ROLES = new Set(['customer', 'mechanic', 'electrician']);
+const VALID_VEHICLE_TYPES = new Set([
+  'bikes', 'scooters', 'petrol_hatchback', 'diesel_hatchback', 'petrol_sedan',
+  'diesel_sedan', 'suvs_mpvs', 'ev_bikes', 'ev_scooters', 'ev_cars', 'commercial'
+]);
 const VERIFICATION_CODE_RE = /^\d{6}$/;
 
 class AuthError extends Error {
@@ -403,9 +407,39 @@ function createAuthService({
       created_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS bookings (
+      id TEXT PRIMARY KEY,
+      customer_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      technician_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      technician_role TEXT NOT NULL CHECK (technician_role IN ('mechanic', 'electrician')),
+      vehicle_type TEXT NOT NULL,
+      vehicle_brand TEXT NOT NULL,
+      vehicle_model TEXT NOT NULL,
+      registration_number TEXT NOT NULL DEFAULT '',
+      service_category TEXT NOT NULL,
+      problem_id TEXT NOT NULL,
+      problem_name TEXT NOT NULL,
+      issue_type TEXT,
+      problem_description TEXT NOT NULL DEFAULT '',
+      customer_location TEXT NOT NULL,
+      customer_latitude REAL NOT NULL,
+      customer_longitude REAL NOT NULL,
+      labor_charge INTEGER NOT NULL,
+      labor_period TEXT NOT NULL,
+      payment_method TEXT NOT NULL,
+      payment_status TEXT NOT NULL DEFAULT 'demo_not_processed'
+        CHECK (payment_status = 'demo_not_processed'),
+      complaint_photos_json TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'submitted'
+        CHECK (status IN ('submitted', 'accepted', 'completed', 'cancelled')),
+      created_at INTEGER NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS auth_sessions_expires_at_idx ON auth_sessions(expires_at);
     CREATE INDEX IF NOT EXISTS verification_codes_expires_at_idx ON email_verification_codes(expires_at);
     CREATE INDEX IF NOT EXISTS phone_verification_codes_expires_at_idx ON phone_verification_codes(expires_at);
+    CREATE INDEX IF NOT EXISTS bookings_customer_created_idx ON bookings(customer_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS bookings_technician_created_idx ON bookings(technician_id, created_at DESC);
   `);
 
   migrateAuthDatabase(database);
@@ -978,8 +1012,12 @@ function createAuthService({
 
     const toRadians = degrees => degrees * Math.PI / 180;
     const nearby = database.prepare(`
-      SELECT id, full_name, role, latitude, longitude FROM users
-      WHERE role = ? AND registration_verified = 1 AND latitude IS NOT NULL AND longitude IS NOT NULL
+      SELECT users.id, users.full_name, users.role, users.latitude, users.longitude,
+        technician_profiles.workshop_name, technician_profiles.experience_years
+      FROM users
+      LEFT JOIN technician_profiles ON technician_profiles.user_id = users.id
+      WHERE users.role = ? AND users.registration_verified = 1
+        AND users.latitude IS NOT NULL AND users.longitude IS NOT NULL
     `).all(role);
     const technicians = nearby.map(technician => {
       const latitudeDelta = toRadians(technician.latitude - latitude);
@@ -992,12 +1030,220 @@ function createAuthService({
         id: technician.id,
         name: technician.full_name,
         role: technician.role,
+        workshopName: technician.workshop_name || '',
+        experienceYears: technician.experience_years || 0,
         distanceKm: Math.round(distance * 10) / 10
       };
     }).filter(technician => technician.distanceKm <= 25)
       .sort((left, right) => left.distanceKm - right.distanceKm);
 
     sendJson(res, 200, { technicians });
+  }
+
+  function getCurrentLaborRate() {
+    const hour = Number(new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Kolkata',
+      hour: 'numeric',
+      hourCycle: 'h23'
+    }).format(new Date()));
+    if (hour >= 6 && hour < 18) return { amount: 500, period: 'Day (6:00 AM–6:00 PM)' };
+    if (hour >= 18) return { amount: 800, period: 'Night (6:00 PM–12:00 AM)' };
+    return { amount: 1000, period: 'Midnight (12:00 AM–6:00 AM)' };
+  }
+
+  function validateBookingText(value, label, maxLength, { required = true } = {}) {
+    if (typeof value !== 'string') throw new AuthError(400, `${label} must be text.`);
+    const text = value.trim();
+    if ((required && !text) || text.length > maxLength || text.includes('\0')) {
+      throw new AuthError(400, `Enter a valid ${label.toLowerCase()} (maximum ${maxLength} characters).`);
+    }
+    return text;
+  }
+
+  function normalizeBooking(body) {
+    const technicianRole = body.technicianRole;
+    if (!['mechanic', 'electrician'].includes(technicianRole)) {
+      throw new AuthError(400, 'Choose a mechanic or electrician for this booking.');
+    }
+    if (typeof body.technicianId !== 'string' || !/^[a-f0-9]{32}$/i.test(body.technicianId)) {
+      throw new AuthError(400, 'Choose a registered nearby technician.');
+    }
+
+    const vehicleType = validateBookingText(body.vehicleType, 'Vehicle type', 40);
+    if (!VALID_VEHICLE_TYPES.has(vehicleType)) throw new AuthError(400, 'Select a valid vehicle type.');
+    const serviceCategory = validateBookingText(body.serviceCategory, 'Service category', 40);
+    if (!['emergency', 'basic', 'repair', 'replace', 'safety_comfort'].includes(serviceCategory)) {
+      throw new AuthError(400, 'Select a valid service category.');
+    }
+    const problemId = validateBookingText(body.problemId, 'Service task', 100);
+    if (!/^[a-z0-9_-]+$/i.test(problemId)) throw new AuthError(400, 'Select a valid service task.');
+
+    const latitude = parseCoordinate(body.latitude);
+    const longitude = parseCoordinate(body.longitude);
+    if (latitude === null || latitude < -90 || latitude > 90 || longitude === null || longitude < -180 || longitude > 180) {
+      throw new AuthError(400, 'Provide a valid service location.');
+    }
+
+    const issueType = body.issueType == null ? null : body.issueType;
+    if (issueType !== null && !['mechanical', 'electrical'].includes(issueType)) {
+      throw new AuthError(400, 'Choose a valid issue type.');
+    }
+    const paymentMethod = body.paymentMethod;
+    if (!['upi_gpay', 'upi_phonepe', 'upi_paytm', 'upi_bhim', 'card_debit', 'card_credit', 'netbanking', 'cash_on_request'].includes(paymentMethod)) {
+      throw new AuthError(400, 'Choose a valid demo payment method.');
+    }
+
+    if (!Array.isArray(body.complaintPhotos) || body.complaintPhotos.length < 1 || body.complaintPhotos.length > 5) {
+      throw new AuthError(400, 'Attach between 1 and 5 complaint photos.');
+    }
+    const complaintPhotos = body.complaintPhotos.map(photo => {
+      if (!photo || typeof photo !== 'object' || Array.isArray(photo)) {
+        throw new AuthError(400, 'Complaint photo metadata is invalid.');
+      }
+      const name = validateBookingText(photo.name, 'Complaint photo name', 255);
+      if (/[\\/]/.test(name) || /[\u0001-\u001f\u007f]/.test(name)) {
+        throw new AuthError(400, 'Complaint photo name is invalid.');
+      }
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(photo.type) ||
+          !Number.isInteger(photo.size) || photo.size < 0 || photo.size > 5 * 1024 * 1024) {
+        throw new AuthError(400, 'Complaint photos must be JPG, PNG, or WebP and no larger than 5 MB each.');
+      }
+      return { name, type: photo.type, size: photo.size };
+    });
+
+    const registrationNumber = validateBookingText(body.registrationNumber ?? '', 'Registration number', 32, { required: false });
+    if (vehicleType.startsWith('ev_') && !registrationNumber) {
+      throw new AuthError(400, 'Enter the EV registration number.');
+    }
+
+    return {
+      technicianId: body.technicianId,
+      technicianRole,
+      vehicleType,
+      vehicleBrand: validateBookingText(body.vehicleBrand, 'Vehicle brand', 100),
+      vehicleModel: validateBookingText(body.vehicleModel, 'Vehicle model', 100),
+      registrationNumber,
+      serviceCategory,
+      problemId,
+      problemName: validateBookingText(body.problemName, 'Service task name', 200),
+      issueType,
+      problemDescription: validateBookingText(body.problemDescription ?? '', 'Problem description', 2000, { required: false }),
+      location: validateBookingText(body.location, 'Service location', 300),
+      latitude,
+      longitude,
+      paymentMethod,
+      complaintPhotos
+    };
+  }
+
+  async function createBooking(req, res) {
+    const customer = await getSessionUser(req);
+    if (!customer) throw new AuthError(401, 'Sign in as a customer to submit a booking.');
+    if (customer.role !== 'customer') throw new AuthError(403, 'Only customer accounts can submit bookings.');
+    const body = normalizeBooking(await readJson(req));
+    const technician = await first(`
+      SELECT users.id, users.full_name, users.role, users.latitude, users.longitude,
+        technician_profiles.workshop_name, technician_profiles.experience_years
+      FROM users
+      LEFT JOIN technician_profiles ON technician_profiles.user_id = users.id
+      WHERE users.id = ? AND users.role = ? AND users.registration_verified = 1
+    `, [body.technicianId, body.technicianRole]);
+    if (!technician) throw new AuthError(404, 'The selected registered technician was not found.');
+
+    const toRadians = degrees => degrees * Math.PI / 180;
+    const latitudeDelta = toRadians(technician.latitude - body.latitude);
+    const longitudeDelta = toRadians(technician.longitude - body.longitude);
+    const distanceKm = 2 * 6371 * Math.asin(Math.sqrt(
+      Math.sin(latitudeDelta / 2) ** 2 +
+      Math.cos(toRadians(body.latitude)) * Math.cos(toRadians(technician.latitude)) * Math.sin(longitudeDelta / 2) ** 2
+    ));
+    if (!Number.isFinite(distanceKm) || distanceKm > 25) {
+      throw new AuthError(409, 'The selected technician is outside the 25 km service area. Choose another nearby technician.');
+    }
+
+    const id = `VME-${randomBytes(12).toString('hex').toUpperCase()}`;
+    const createdAt = Date.now();
+    const labor = getCurrentLaborRate();
+    transaction(() => {
+      database.prepare(`
+        INSERT INTO bookings (
+          id, customer_id, technician_id, technician_role, vehicle_type, vehicle_brand, vehicle_model,
+          registration_number, service_category, problem_id, problem_name, issue_type, problem_description,
+          customer_location, customer_latitude, customer_longitude, labor_charge, labor_period,
+          payment_method, complaint_photos_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id, customer.id, technician.id, technician.role, body.vehicleType, body.vehicleBrand, body.vehicleModel,
+        body.registrationNumber, body.serviceCategory, body.problemId, body.problemName, body.issueType,
+        body.problemDescription, body.location, body.latitude, body.longitude, labor.amount, labor.period,
+        body.paymentMethod, JSON.stringify(body.complaintPhotos), createdAt
+      );
+    });
+
+    sendJson(res, 201, {
+      booking: {
+        id,
+        status: 'submitted',
+        paymentStatus: 'demo_not_processed',
+        laborCharge: labor.amount,
+        laborPeriod: labor.period,
+        createdAt,
+        technician: {
+          id: technician.id,
+          name: technician.full_name,
+          role: technician.role,
+          workshopName: technician.workshop_name || '',
+          experienceYears: technician.experience_years || 0,
+          distanceKm: Math.round(distanceKm * 10) / 10
+        }
+      }
+    });
+  }
+
+  async function listAssignedBookings(req, res) {
+    const technician = await getSessionUser(req);
+    if (!technician) throw new AuthError(401, 'Sign in to view assigned bookings.');
+    if (!['mechanic', 'electrician'].includes(technician.role)) {
+      throw new AuthError(403, 'Only mechanic and electrician accounts can view assigned bookings.');
+    }
+    const bookings = database.prepare(`
+      SELECT bookings.*, customers.full_name AS customer_name, customers.phone AS customer_phone
+      FROM bookings
+      JOIN users AS customers ON customers.id = bookings.customer_id
+      WHERE bookings.technician_id = ? AND bookings.technician_role = ?
+      ORDER BY bookings.created_at DESC
+      LIMIT 100
+    `).all(technician.id, technician.role);
+    sendJson(res, 200, {
+      bookings: bookings.map(booking => ({
+        id: booking.id,
+        status: booking.status,
+        createdAt: booking.created_at,
+        customer: { name: booking.customer_name, phone: booking.customer_phone },
+        vehicle: {
+          type: booking.vehicle_type,
+          brand: booking.vehicle_brand,
+          model: booking.vehicle_model,
+          registrationNumber: booking.registration_number
+        },
+        service: {
+          category: booking.service_category,
+          problemId: booking.problem_id,
+          problemName: booking.problem_name,
+          issueType: booking.issue_type,
+          description: booking.problem_description
+        },
+        location: {
+          address: booking.customer_location,
+          latitude: booking.customer_latitude,
+          longitude: booking.customer_longitude
+        },
+        laborCharge: booking.labor_charge,
+        laborPeriod: booking.labor_period,
+        paymentStatus: booking.payment_status,
+        complaintPhotos: JSON.parse(booking.complaint_photos_json)
+      }))
+    });
   }
 
   async function handle(req, res) {
@@ -1021,7 +1267,10 @@ function createAuthService({
       await listNearbyTechnicians(req, res, requestUrl);
       return;
     }
-
+    if (route === '/api/technician/bookings' && req.method === 'GET') {
+      await listAssignedBookings(req, res);
+      return;
+    }
     const postRoutes = new Set([
       '/api/auth/register',
       '/api/auth/verify-registration',
@@ -1029,7 +1278,8 @@ function createAuthService({
       '/api/auth/login',
       '/api/auth/logout',
       '/api/auth/password-reset/request',
-      '/api/auth/password-reset/complete'
+      '/api/auth/password-reset/complete',
+      '/api/bookings'
     ]);
 
     if (!postRoutes.has(route)) {
@@ -1054,7 +1304,8 @@ function createAuthService({
       '/api/auth/login': login,
       '/api/auth/logout': logout,
       '/api/auth/password-reset/request': requestPasswordReset,
-      '/api/auth/password-reset/complete': completePasswordReset
+      '/api/auth/password-reset/complete': completePasswordReset,
+      '/api/bookings': createBooking
     };
 
     const handler = routeHandlers[route];

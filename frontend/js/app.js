@@ -83,6 +83,8 @@ const state = {
   nearbyTechniciansStatus: 'idle',
   nearbyTechniciansError: '',
   nearbyTechniciansRequestId: 0,
+  selectedTechnicianId: '',
+  bookingSubmitting: false,
 
   // Active Ongoing Booking (null or object)
   activeOrder: {
@@ -507,7 +509,7 @@ function setRole(role) {
   }
 
   updateUIForRole();
-  if (state.activeView !== 'home') navigateTo('home');
+  if (!state.isLoggedIn && state.activeView !== 'home') navigateTo('home');
   showToast(`Switched to ${role.toUpperCase()} mode!`, 'info');
 }
 
@@ -548,22 +550,24 @@ function renderActiveOrderBanner() {
           <div class="banner-pulse-dot"></div>
           <div>
             <div style="font-weight: 700; font-size: 0.95rem; color: #fff;">
-              Active Request: ${state.activeOrder.problem}
+              ${state.activeOrder.status === 'submitted' ? 'Booking request submitted' : `Active Request: ${escapeHTML(state.activeOrder.problem)}`}
             </div>
             <div style="font-size: 0.8rem; color: var(--text-secondary);">
-              Assigned: <strong>${state.activeOrder.technician.name}</strong> (${state.activeOrder.technician.role}) • ETA: <strong style="color: var(--primary-light);">${state.activeOrder.technician.etaMins} mins</strong>
+              Sent to <strong>${escapeHTML(state.activeOrder.technician.name)}</strong> (${escapeHTML(state.activeOrder.technician.role)})${state.activeOrder.status === 'submitted' ? ' · awaiting technician review' : ` • ETA: ${state.activeOrder.technician.etaMins} mins`}
             </div>
           </div>
         </div>
         <div style="display: flex; gap: 8px;">
+          ${state.activeOrder.status === 'submitted' ? '' : `
           <button class="btn-primary" style="padding: 8px 16px; font-size: 0.85rem;" onclick="openInAppCall('${state.activeOrder.technician.name}', '${state.activeOrder.technician.role}')">
             ${renderIconImage('phone')} Direct Call
           </button>
           <button class="btn-secondary" style="padding: 8px 16px; font-size: 0.85rem;" onclick="openInAppChat()">
             ${renderIconImage('message-circle')} Live Chat
           </button>
+          `}
           <button class="btn-secondary" style="padding: 8px 16px; font-size: 0.85rem;" onclick="navigateTo('orders')">
-            ${renderIconImage('map-pin')} Track Live
+            ${renderIconImage('clipboard')} View Booking
           </button>
         </div>
       </div>
@@ -696,6 +700,12 @@ function renderComplaintPhotoPreview() {
 }
 
 function prepareBookingPaymentStep() {
+  if (!state.isLoggedIn || state.currentUser.userType !== 'customer') {
+    showToast('Sign in with a customer account to select a technician and submit a booking.', 'error');
+    openAuthModal('login');
+    return false;
+  }
+
   const descInput = document.getElementById('serviceProblemDescInput');
   const locationInput = document.getElementById('serviceLocationInput');
   const registrationInput = document.getElementById('serviceRegistrationInput');
@@ -710,6 +720,10 @@ function prepareBookingPaymentStep() {
   if (state.bookingDraft.vehicleType.startsWith('ev_') &&
       !hasBookingSelection(state.bookingDraft.registrationNumber, 'Please enter the EV registration number.')) return false;
   if (!hasBookingSelection(state.bookingDraft.attachments.length, 'Please take or select at least one complaint photo.')) return false;
+  if (!state.nearbyTechnicians.some(technician => technician.id === state.selectedTechnicianId)) {
+    showToast('Select a registered nearby technician to receive your booking.', 'error');
+    return false;
+  }
 
   const labor = getLaborRate();
   state.bookingDraft.laborCharge = labor.amount;
@@ -1237,6 +1251,7 @@ window.selectTechnicianType = function(type) {
   if (!['mechanic', 'electrician'].includes(type)) return;
   state.bookingDraft.technicianType = type;
   state.nearbyTechniciansKey = '';
+  state.selectedTechnicianId = '';
   renderStep5ReportAndLocation();
 };
 
@@ -1262,6 +1277,9 @@ async function loadNearbyTechnicians() {
     const result = await authApiRequest(`/api/technicians?${query}`);
     if (requestId !== state.nearbyTechniciansRequestId) return;
     state.nearbyTechnicians = result.technicians;
+    if (!state.nearbyTechnicians.some(technician => technician.id === state.selectedTechnicianId)) {
+      state.selectedTechnicianId = '';
+    }
     state.nearbyTechniciansStatus = 'loaded';
   } catch (error) {
     if (requestId !== state.nearbyTechniciansRequestId) return;
@@ -1280,6 +1298,10 @@ function renderNearbyTechnicians() {
     return;
   }
   if (state.nearbyTechniciansStatus === 'error') {
+    if (!state.isLoggedIn) {
+      container.innerHTML = '<p class="nearby-technicians-message">Sign in as a customer to find and select a registered technician. <button type="button" class="btn-secondary" onclick="openAuthModal(\'login\')">Sign in</button></p>';
+      return;
+    }
     container.innerHTML = `<p class="nearby-technicians-message">${escapeHTML(state.nearbyTechniciansError || 'Unable to load nearby technicians.')}</p>`;
     return;
   }
@@ -1291,15 +1313,30 @@ function renderNearbyTechnicians() {
   container.innerHTML = `
     <div class="nearby-technicians-heading">Registered ${state.bookingDraft.technicianType}s nearby</div>
     ${state.nearbyTechnicians.map(technician => `
-      <div class="nearby-technician-row">
+      <div class="nearby-technician-row ${technician.id === state.selectedTechnicianId ? 'selected' : ''}">
         <div class="nearby-technician-details">
           <strong>${escapeHTML(technician.name)}</strong>
-          <span>${technician.distanceKm.toFixed(1)} km away</span>
+          <span>${escapeHTML(technician.workshopName || 'Registered VME technician')} · ${technician.distanceKm.toFixed(1)} km away</span>
         </div>
+        <button type="button" class="${technician.id === state.selectedTechnicianId ? 'btn-primary' : 'btn-secondary'}"
+          aria-pressed="${technician.id === state.selectedTechnicianId}"
+          onclick="selectBookingTechnician('${escapeHTML(technician.id)}')">
+          ${technician.id === state.selectedTechnicianId ? 'Selected' : 'Select'}
+        </button>
       </div>
     `).join('')}
   `;
 }
+
+window.selectBookingTechnician = function(technicianId) {
+  const technician = state.nearbyTechnicians.find(item => item.id === technicianId);
+  if (!technician) {
+    showToast('That technician is no longer available. Refresh the nearby list.', 'error');
+    return;
+  }
+  state.selectedTechnicianId = technician.id;
+  renderNearbyTechnicians();
+};
 
 window.detectCurrentGPS = function() {
   const locationInput = document.getElementById('serviceLocationInput');
@@ -1309,6 +1346,7 @@ window.detectCurrentGPS = function() {
         state.bookingDraft.lat = pos.coords.latitude;
         state.bookingDraft.lng = pos.coords.longitude;
         state.nearbyTechniciansKey = '';
+        state.selectedTechnicianId = '';
         const autoAddr = `Near GPS Lat: ${pos.coords.latitude.toFixed(4)}, Lng: ${pos.coords.longitude.toFixed(4)}, Bengaluru`;
         state.bookingDraft.location = autoAddr;
         if (locationInput) locationInput.value = autoAddr;
@@ -1320,6 +1358,7 @@ window.detectCurrentGPS = function() {
         const sampleAddr = 'Outer Ring Road, Kadubeesanahalli, Bengaluru, Karnataka 560103';
         state.bookingDraft.location = sampleAddr;
         state.nearbyTechniciansKey = '';
+        state.selectedTechnicianId = '';
         if (locationInput) locationInput.value = sampleAddr;
         void loadNearbyTechnicians();
         showToast('Location pinpointed via network triangulation!', 'info');
@@ -1329,6 +1368,7 @@ window.detectCurrentGPS = function() {
     const sampleAddr = '100 Feet Road, Indiranagar, Bengaluru, Karnataka';
     state.bookingDraft.location = sampleAddr;
     state.nearbyTechniciansKey = '';
+    state.selectedTechnicianId = '';
     if (locationInput) locationInput.value = sampleAddr;
     void loadNearbyTechnicians();
     showToast('Location set from preset address.', 'info');
@@ -1478,65 +1518,99 @@ window.selectPaymentMethod = function(methodId) {
 };
 
 // Step 7: Complete Submission & Congratulations ("Thanks to customer / Congratulations")
-function completeBookingSubmission() {
+async function completeBookingSubmission() {
+  if (state.bookingSubmitting) return;
   if (!state.isLoggedIn) {
     openAuthModal('login');
     showToast('Sign in or create an account before submitting a booking.', 'error');
     return;
   }
 
+  const selectedTechnician = state.nearbyTechnicians.find(technician =>
+    technician.id === state.selectedTechnicianId
+  );
+  if (!selectedTechnician) {
+    showToast('Select a registered nearby technician before submitting your booking.', 'error');
+    state.bookingStep = 5;
+    renderWizardStep();
+    return;
+  }
+
   const isEV = state.bookingDraft.vehicleType.startsWith('ev_');
-  const preferredEVTech = isEV && state.bookingDraft.technicianType === 'electrician'
-    ? VME_DATA.technicians.find(technician =>
-      technician.role === 'electrician' &&
-      technician.specializations.some(specialization =>
-        state.bookingDraft.vehicleType === 'ev_cars'
-          ? /EV Cars|Battery Pack BMS/i.test(specialization)
-          : /EV Bikes|EV Scooters/i.test(specialization)
-      )
-    )
-    : null;
-  const assignedTech = preferredEVTech || VME_DATA.technicians.find(
-    technician => technician.role === state.bookingDraft.technicianType
-  ) || VME_DATA.technicians[0];
+  state.bookingSubmitting = true;
+  const nextButton = document.getElementById('wizardNextBtn');
+  if (nextButton) nextButton.disabled = true;
+  try {
+    const result = await authApiRequest('/api/bookings', {
+      technicianId: selectedTechnician.id,
+      technicianRole: state.bookingDraft.technicianType,
+      vehicleType: state.bookingDraft.vehicleType,
+      vehicleBrand: state.bookingDraft.brand,
+      vehicleModel: state.bookingDraft.model,
+      registrationNumber: state.bookingDraft.registrationNumber,
+      serviceCategory: state.bookingDraft.category,
+      problemId: state.bookingDraft.problemId,
+      problemName: state.bookingDraft.problemName,
+      issueType: isEV ? state.bookingDraft.evIssueType : null,
+      problemDescription: state.bookingDraft.problemDescription,
+      location: state.bookingDraft.location,
+      latitude: state.bookingDraft.lat,
+      longitude: state.bookingDraft.lng,
+      paymentMethod: state.bookingDraft.paymentMethod,
+      complaintPhotos: state.bookingDraft.complaintPhotos.map(photo => ({
+        name: photo.name,
+        type: photo.type,
+        size: photo.size
+      }))
+    });
+    const booking = result.booking;
+    const technician = booking.technician;
+    const assignedTech = {
+      ...selectedTechnician,
+      id: technician.id,
+      name: technician.name,
+      role: technician.role,
+      workshop: technician.workshopName || 'Registered VME technician',
+      experience: technician.experienceYears,
+      distanceKm: technician.distanceKm,
+      avatar: '',
+      etaMins: null
+    };
 
-  const orderSuffix = globalThis.crypto.getRandomValues(new Uint32Array(1))[0] % 9000 + 1000;
-  const orderId = `VME-${state.bookingDraft.category.substring(0, 3).toUpperCase()}-${orderSuffix}`;
-  const labor = getBookingLaborRate();
-  const registrationSuffix = state.bookingDraft.registrationNumber
-    ? ` (${state.bookingDraft.registrationNumber})`
-    : '';
-  const vehicleDescription = `${state.bookingDraft.brand} ${state.bookingDraft.model}${registrationSuffix}`;
+    state.activeOrder = {
+      id: booking.id,
+      date: new Date(booking.createdAt).toLocaleString(),
+      status: booking.status,
+      requestStatus: 'Submitted',
+      vehicle: `${state.bookingDraft.brand} ${state.bookingDraft.model}${state.bookingDraft.registrationNumber ? ` (${state.bookingDraft.registrationNumber})` : ''}`,
+      category: VME_DATA.categories.find(category => category.id === state.bookingDraft.category)?.name || 'Service',
+      problem: state.bookingDraft.problemName,
+      issueType: isEV ? state.bookingDraft.evIssueType : null,
+      registrationNumber: state.bookingDraft.registrationNumber,
+      attachments: state.bookingDraft.complaintPhotos.map(photo => photo.name),
+      complaintPhotos: state.bookingDraft.complaintPhotos.map(photo => ({ ...photo })),
+      problemDescription: state.bookingDraft.problemDescription,
+      laborCharge: booking.laborCharge,
+      laborPeriod: booking.laborPeriod,
+      technician: assignedTech,
+      location: state.bookingDraft.location,
+      paymentMethod: PAYMENT_METHOD_LABELS[state.bookingDraft.paymentMethod] || 'Demo payment method',
+      paymentStatus: booking.paymentStatus,
+      messages: [
+        { sender: 'tech', text: `Your request for ${state.bookingDraft.problemName} has been delivered to the assigned technician.`, time: 'Just now' }
+      ]
+    };
 
-  // Create active order
-  state.activeOrder = {
-    id: orderId,
-    date: 'Just Now',
-    status: 'en_route',
-    requestStatus: 'Accepted',
-    vehicle: vehicleDescription,
-    category: VME_DATA.categories.find(c => c.id === state.bookingDraft.category)?.name || 'Service',
-    problem: state.bookingDraft.problemName,
-    issueType: isEV ? state.bookingDraft.evIssueType : null,
-    registrationNumber: state.bookingDraft.registrationNumber,
-    attachments: [...state.bookingDraft.attachments],
-    complaintPhotos: state.bookingDraft.complaintPhotos.map(photo => ({ ...photo })),
-    problemDescription: state.bookingDraft.problemDescription,
-    laborCharge: labor.amount,
-    laborPeriod: labor.period,
-    technician: assignedTech,
-    location: state.bookingDraft.location,
-    paymentMethod: PAYMENT_METHOD_LABELS[state.bookingDraft.paymentMethod] || 'Demo payment method',
-    paymentStatus: 'demo_not_processed',
-    messages: [
-      { sender: 'tech', text: `Hi! I have accepted your request for ${state.bookingDraft.problemName} and received ${state.bookingDraft.attachments.length} complaint photo${state.bookingDraft.attachments.length === 1 ? '' : 's'}. Heading your way right now!`, time: 'Just now' }
-    ]
-  };
-
-  state.bookingStep = 7;
-  renderWizardStep();
-  renderActiveOrderBanner();
-  showToast('Booking submitted successfully! Congratulations!', 'success');
+    state.bookingStep = 7;
+    renderWizardStep();
+    renderActiveOrderBanner();
+    showToast('Booking saved and delivered to your selected technician.', 'success');
+  } catch (error) {
+    showToast(error.message, 'error');
+  } finally {
+    state.bookingSubmitting = false;
+    if (nextButton) nextButton.disabled = false;
+  }
 }
 
 function renderStep7Congratulations() {
@@ -1550,7 +1624,7 @@ function renderStep7Congratulations() {
       <div class="congrats-icon-ring">${renderIconImage('sparkles')}</div>
       <h2 class="congrats-title">Congratulations & Thank You!</h2>
       <p style="color: var(--text-secondary); max-width: 500px; margin: 0 auto 1.5rem auto;">
-        Your service request has been confirmed and priority dispatched. A certified specialist is already assigned and heading to your location.
+        Your request is saved and delivered to the selected registered technician. The technician will review the details and contact you.
       </p>
 
       <div class="congrats-order-badge">
@@ -1572,40 +1646,40 @@ function renderStep7Congratulations() {
       <!-- Assigned Technician Card -->
       <div class="assigned-tech-card">
         <div style="font-size: 0.75rem; color: var(--primary-light); font-weight: 700; text-transform: uppercase;">
-          Assigned Specialist Nearby
+            Booking Assigned to Registered Specialist
         </div>
         <div class="tech-info-row">
-          <div class="tech-avatar-circle">${renderPortraitImage(tech.avatar)}</div>
+          <div class="tech-avatar-circle">${tech.avatar ? renderPortraitImage(tech.avatar) : renderIconImage(tech.role === 'electrician' ? 'zap' : 'wrench')}</div>
           <div style="flex: 1;">
             <div style="font-weight: 700; font-size: 1.15rem; color: var(--text-main);">${tech.name}</div>
-            <div style="font-size: 0.82rem; color: var(--text-secondary);">${tech.workshop} • <strong>${tech.experience} Exp</strong></div>
-            <div style="font-size: 0.8rem; color: var(--amber); margin-top: 2px;">
-              ${renderIconImage('star', 'rating-star')} ${tech.rating} (${tech.reviewsCount} verified jobs)
-            </div>
+            <div style="font-size: 0.82rem; color: var(--text-secondary);">${escapeHTML(tech.workshop || 'Registered VME technician')} · ${tech.experience} years experience</div>
           </div>
           <div style="text-align: right;">
-            <div style="font-size: 1.3rem; font-weight: 800; color: var(--primary-light);">${tech.etaMins} mins</div>
+            <div style="font-size: 1rem; font-weight: 800; color: var(--primary-light);">Request sent</div>
             <div style="font-size: 0.75rem; color: var(--text-secondary);">${tech.distanceKm} km away</div>
           </div>
         </div>
 
         <!-- Direct In-App Contact Buttons -->
-        <div class="tech-action-buttons">
+        ${state.activeOrder.status === 'submitted' ? '' : `<div class="tech-action-buttons">
           <button class="btn-call-direct" onclick="openInAppCall('${tech.name}', '${tech.role}')">
             ${renderIconImage('phone')} Direct In-App Call
           </button>
           <button class="btn-chat-direct" onclick="openInAppChat()">
             ${renderIconImage('message-circle')} Direct In-App Chat
           </button>
-        </div>
+        </div>`}
       </div>
 
       <!-- Live Order Status Tracker -->
       <div class="status-tracker-card" style="text-align: left; max-width: 520px; margin: 1.5rem auto;">
         <div style="font-weight: 700; font-size: 1rem; margin-bottom: 1rem; display: flex; align-items: center; justify-content: space-between;">
-          <span>Live Service Progress</span>
-          <span style="font-size: 0.75rem; color: var(--emerald); font-weight: 700;">● Active Tracking</span>
+          <span>Service Request Status</span>
+          <span style="font-size: 0.75rem; color: var(--amber); font-weight: 700;">${state.activeOrder.status === 'submitted' ? 'Awaiting technician review' : 'Active Tracking'}</span>
         </div>
+        ${state.activeOrder.status === 'submitted' ? `
+          <p>Your booking and vehicle details are stored and available in the assigned technician's dashboard. Live location tracking starts only after the technician accepts.</p>
+        ` : `
         <div class="tracker-timeline">
           <div class="timeline-step completed">
             <div class="timeline-label">1. Request Submitted</div>
@@ -1628,11 +1702,12 @@ function renderStep7Congratulations() {
             <div class="timeline-desc">Digital warranty receipt generated</div>
           </div>
         </div>
+        `}
       </div>
 
       <div style="display: flex; justify-content: center; gap: 1rem; margin-top: 2rem;">
         <button class="btn-primary" onclick="navigateTo('orders')">
-          ${renderIconImage('map-pin')} View Live Radar Map & Details
+          ${renderIconImage('clipboard')} View Booking Details
         </button>
         <button class="btn-secondary" onclick="startNewBooking()">
           ${renderIconImage('plus')} Book Another Service
@@ -1993,6 +2068,23 @@ function renderOrdersList(filter = 'active') {
 
     const order = state.activeOrder;
     const tech = order.technician;
+
+    if (order.status === 'submitted') {
+      container.innerHTML = `
+        <article class="booking-wizard-card">
+          <span class="cat-badge-pill">● REQUEST SENT · AWAITING TECHNICIAN</span>
+          <h2>${escapeHTML(order.problem)}</h2>
+          <p><strong>Booking:</strong> ${escapeHTML(order.id)}</p>
+          <p><strong>Vehicle:</strong> ${escapeHTML(order.vehicle)}</p>
+          <p><strong>Assigned ${escapeHTML(tech.role)}:</strong> ${escapeHTML(tech.name)} · ${escapeHTML(tech.workshop || 'Registered VME technician')}</p>
+          <p><strong>Service location:</strong> ${escapeHTML(order.location)}</p>
+          <p><strong>Issue details:</strong> ${escapeHTML(order.problemDescription || 'No additional notes')}</p>
+          <p><strong>Complaint photos:</strong> ${order.attachments.map(name => escapeHTML(name)).join(', ')}</p>
+          <p>Request is stored and visible only to you and the assigned technician. Live tracking is not available until the technician accepts.</p>
+        </article>
+      `;
+      return;
+    }
 
     container.innerHTML = `
       <div class="booking-wizard-card" style="margin-bottom: 2rem;">
@@ -2728,128 +2820,58 @@ window.toggleConnectedAccount = function(platform) {
 // ==========================================================================
 function renderMechanicDashboard() {
   const container = document.getElementById('mechanicDashboardContent');
-  if (!container) return;
-
-  container.innerHTML = `
-    <div class="hero-banner" style="background: linear-gradient(135deg, rgba(245, 158, 11, 0.15) 0%, rgba(2, 132, 199, 0.15) 100%); border-color: var(--amber);">
-      <div class="hero-tag" style="background: rgba(245, 158, 11, 0.2); border-color: var(--amber); color: var(--amber);">
-        ${renderIconImage('wrench')} MECHANIC CONSOLE
-      </div>
-      <h2 class="hero-title" style="font-size: 1.8rem;">Mechanic On-Demand Job Radar</h2>
-      <p class="hero-desc">
-        Direct customer requests in your 15 km workshop zone. See customer's exact location, initiate in-app calls and chats without external apps.
-      </p>
-    </div>
-
-    <!-- Incoming Job Card -->
-    <div class="booking-wizard-card" style="margin-bottom: 2rem;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-        <span class="cat-badge-pill" style="background: rgba(239, 68, 68, 0.2); color: var(--danger);">${renderIconImage('siren')} LIVE EMERGENCY BREAKDOWN</span>
-        <span style="font-size: 0.8rem; color: var(--text-secondary);">Received 2 mins ago</span>
-      </div>
-
-      <div style="font-size: 1.25rem; font-weight: 800; color: var(--text-main);">
-        Clutch Cable Snapped & Gear Jam
-      </div>
-      <div style="font-size: 0.9rem; color: var(--text-secondary); margin-top: 4px;">
-        Vehicle: <strong>Royal Enfield Classic 350 (KA 01 EK 4482)</strong> • Customer: <strong>Madhu MK</strong>
-      </div>
-      <div style="font-size: 0.88rem; color: var(--primary-light); margin-top: 6px;">
-        ${renderIconImage('map-pin')} Customer Location: <strong>Outer Ring Road near Ecospace Flyover, Bellandur (1.8 km away)</strong>
-      </div>
-
-      <!-- In-App Direct Radar View -->
-      <div class="live-map-card" style="margin-top: 1rem;">
-        <canvas id="mechanicRadarCanvas" width="800" height="260" class="map-viewport" style="height: 260px;"></canvas>
-      </div>
-
-      <div style="display: flex; gap: 10px; margin-top: 1.5rem; flex-wrap: wrap;">
-        <button class="btn-primary" style="flex: 1;" onclick="mechanicAcceptJob()">
-          ${renderIconImage('check')} Accept Job & Navigate In-App
-        </button>
-        <button class="btn-secondary" onclick="openInAppCall('Madhu MK', 'Customer')">
-          ${renderIconImage('phone')} Call Customer Directly
-        </button>
-        <button class="btn-secondary" onclick="openInAppChat()">
-          ${renderIconImage('message-circle')} Chat with Customer
-        </button>
-      </div>
-    </div>
-  `;
-
-  setTimeout(() => {
-    const canvas = document.getElementById('mechanicRadarCanvas');
-    if (canvas) {
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#0f172a';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.fillStyle = '#38bdf8';
-      ctx.font = 'bold 14px Inter';
-      ctx.fillText('Live Mechanic Radar: Customer Location Pinpointed at Lat 12.9260, Lng 77.6762', 20, 40);
-      ctx.strokeStyle = '#f59e0b';
-      ctx.beginPath();
-      ctx.arc(200, 130, 30, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.fillStyle = '#ef4444';
-      ctx.fillText('Breakdown Spot (1.8 km)', 240, 135);
-    }
-  }, 50);
+  if (container) void renderTechnicianDashboard(container, 'mechanic');
 }
-
-window.mechanicAcceptJob = function() {
-  showToast('Job Accepted! Customer notified that Mechanic is en route.', 'success');
-};
 
 function renderElectricianDashboard() {
   const container = document.getElementById('electricianDashboardContent');
-  if (!container) return;
-
-  container.innerHTML = `
-    <div class="hero-banner" style="background: linear-gradient(135deg, rgba(6, 182, 212, 0.15) 0%, rgba(2, 132, 199, 0.15) 100%); border-color: var(--electric);">
-      <div class="hero-tag" style="background: rgba(6, 182, 212, 0.2); border-color: var(--electric); color: var(--electric);">
-        ${renderIconImage('zap')} ELECTRICIAN CONSOLE
-      </div>
-      <h2 class="hero-title" style="font-size: 1.8rem;">High-Voltage & Auto Electrical Radar</h2>
-      <p class="hero-desc">
-        Specialized EV battery diagnostics, BMS fault clearance, charging port unlocks, and alternator repair jobs.
-      </p>
-    </div>
-
-    <!-- Active EV Job Card -->
-    <div class="booking-wizard-card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-        <span class="cat-badge-pill" style="background: rgba(6, 182, 212, 0.2); color: var(--electric);">${renderIconImage('battery-charging')} EV SYSTEM DIAGNOSTICS</span>
-        <span style="font-size: 0.8rem; color: var(--text-secondary);">Direct Request</span>
-      </div>
-
-      <div style="font-size: 1.25rem; font-weight: 800; color: var(--text-main);">
-        BMS Thermal Lockout & 12V Auxiliary Failure
-      </div>
-      <div style="font-size: 0.9rem; color: var(--text-secondary); margin-top: 4px;">
-        Vehicle: <strong>Tata Motors Nexon EV (KA 03 MK 7721)</strong> • Customer: <strong>Madhu MK</strong>
-      </div>
-      <div style="font-size: 0.88rem; color: var(--emerald); margin-top: 6px;">
-        ${renderIconImage('map-pin')} Exact Coordinates: <strong>Lat 12.9260, Lng 77.6762 (Ecospace Shoulder)</strong>
-      </div>
-
-      <div style="display: flex; gap: 10px; margin-top: 1.5rem; flex-wrap: wrap;">
-        <button class="btn-primary" style="flex: 1;" onclick="electricianRunDiagnostics()">
-          ${renderIconImage('zap')} Run Remote CAN-Bus Diagnostic
-        </button>
-        <button class="btn-secondary" onclick="openInAppCall('Madhu MK', 'Customer')">
-          ${renderIconImage('phone')} Direct In-App VoIP Call
-        </button>
-        <button class="btn-secondary" onclick="openInAppChat()">
-          ${renderIconImage('message-circle')} Chat with Customer
-        </button>
-      </div>
-    </div>
-  `;
+  if (container) void renderTechnicianDashboard(container, 'electrician');
 }
 
-window.electricianRunDiagnostics = function() {
-  showToast('OBD & BMS Diagnostic Link Established: Auxiliary 12V voltage 8.2V (Discharged). Jumpstart pack recommended.', 'success');
-};
+async function renderTechnicianDashboard(container, role) {
+  const isMechanic = role === 'mechanic';
+  const accent = isMechanic ? 'var(--amber)' : 'var(--electric)';
+  const icon = isMechanic ? 'wrench' : 'zap';
+  const title = isMechanic ? 'Mechanic Service Requests' : 'Electrician Service Requests';
+  container.innerHTML = `
+    <div class="hero-banner" style="border-color: ${accent};">
+      <div class="hero-tag">${renderIconImage(icon)} ${isMechanic ? 'MECHANIC' : 'ELECTRICIAN'} CONSOLE</div>
+      <h2 class="hero-title" style="font-size: 1.8rem;">${title}</h2>
+      <p class="hero-desc">Bookings assigned to your verified account are listed below.</p>
+    </div>
+    <div id="assignedBookingsList" aria-live="polite">
+      <p class="nearby-technicians-message">Loading assigned bookings…</p>
+    </div>
+  `;
+
+  const list = container.querySelector('#assignedBookingsList');
+  if (!list) return;
+  try {
+    const { bookings } = await authApiRequest('/api/technician/bookings');
+    if (!bookings.length) {
+      list.innerHTML = '<div class="settings-card">No service bookings have been assigned to your account yet.</div>';
+      return;
+    }
+    list.innerHTML = bookings.map(booking => `
+      <article class="booking-wizard-card" style="margin: 1rem 0;">
+        <div style="display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap;">
+          <strong>${escapeHTML(booking.service.problemName)}</strong>
+          <span>${escapeHTML(booking.status)} · ${new Date(booking.createdAt).toLocaleString()}</span>
+        </div>
+        <p><strong>Vehicle:</strong> ${escapeHTML(booking.vehicle.brand)} ${escapeHTML(booking.vehicle.model)} (${escapeHTML(booking.vehicle.type)})${booking.vehicle.registrationNumber ? ` · ${escapeHTML(booking.vehicle.registrationNumber)}` : ''}</p>
+        <p><strong>Customer:</strong> ${escapeHTML(booking.customer.name)} · ${escapeHTML(booking.customer.phone)}</p>
+        <p><strong>Service:</strong> ${escapeHTML(booking.service.category)}${booking.service.issueType ? ` · ${escapeHTML(booking.service.issueType)}` : ''}</p>
+        <p><strong>Issue details:</strong> ${escapeHTML(booking.service.description || 'No additional notes')}</p>
+        <p><strong>Location:</strong> ${escapeHTML(booking.location.address)} · ${booking.location.latitude.toFixed(5)}, ${booking.location.longitude.toFixed(5)}</p>
+        <p><strong>Labor quote:</strong> ₹${booking.laborCharge} · ${escapeHTML(booking.laborPeriod)}</p>
+        <p><strong>Payment:</strong> Not processed (demo)</p>
+        <div><strong>Complaint photos:</strong> ${booking.complaintPhotos.map(photo => escapeHTML(photo.name)).join(', ')}</div>
+      </article>
+    `).join('');
+  } catch (error) {
+    list.innerHTML = `<p class="nearby-technicians-message" role="alert">${escapeHTML(error.message)}</p>`;
+  }
+}
 
 // ==========================================================================
 // AUTH MODALS (Customer, Mechanic, Electrician Registration & Login)
@@ -3082,6 +3104,10 @@ function applyAuthenticatedUser(user) {
   }
   if (connectedGoogleEmail) connectedGoogleEmail.textContent = user.email;
   renderProfileView();
+  if (state.activeView === 'service' && state.bookingStep === 5 && user.role === 'customer') {
+    state.nearbyTechniciansKey = '';
+    void loadNearbyTechnicians();
+  }
 }
 
 async function initializeAuthentication() {

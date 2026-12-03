@@ -5,7 +5,7 @@ const test = require('node:test');
 
 const root = path.resolve(__dirname, '..');
 
-test('booking wizard requires complaint photos and sends attachment metadata to the assigned technician', () => {
+test('booking wizard requires photos and sends their metadata with the persisted assigned booking', () => {
   const html = fs.readFileSync(path.join(root, 'frontend', 'index.html'), 'utf8');
   const app = fs.readFileSync(path.join(root, 'frontend', 'js', 'app.js'), 'utf8');
 
@@ -16,6 +16,7 @@ test('booking wizard requires complaint photos and sends attachment metadata to 
   assert.match(app, /files\.length > 5/);
   assert.match(app, /file\.size > 5 \* 1024 \* 1024/);
   assert.match(app, /complaintPhotos: state\.bookingDraft\.complaintPhotos/);
-  assert.match(app, /Complaint photos sent to \${escapeHTML\(tech\.role\)}/);
-  assert.match(app, /received \${state\.bookingDraft\.attachments\.length} complaint photo/);
+  assert.match(app, /authApiRequest\('\/api\/bookings'/);
+  assert.match(app, /authApiRequest\('\/api\/technician\/bookings'/);
+  assert.match(app, /booking\.complaintPhotos\.map\(photo => escapeHTML\(photo\.name\)\)/);
 });

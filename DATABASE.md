@@ -6,6 +6,7 @@ VME uses SQLite through `better-sqlite3`. The default database is `backend/data/
 ## Tables
 
 ### users
+One row per customer, mechanic, or electrician account. Unique username, email, and phone constraints prevent duplicate identities.
 - `id`: primary key
 - `registration_id`: technician registration identifier
 - `full_name`
@@ -44,6 +45,23 @@ Stores a hash, delivery channel, expiry, attempt count, and send time for each p
 
 ### auth_sessions
 Stores a SHA-256 session-token hash, user reference, and expiry.
+Each signed-in user gets an independent session token; multiple account sessions can remain active at the same time.
+
+### bookings
+Persists customer service requests and assigns each to one verified mechanic or electrician account. The customer and technician references use cascading foreign keys.
+- `id`: booking reference
+- `customer_id`, `technician_id`: account references
+- `technician_role`: `mechanic` or `electrician`
+- `vehicle_type`, `vehicle_brand`, `vehicle_model`, `registration_number`
+- `service_category`, `problem_id`, `problem_name`, `issue_type`, `problem_description`
+- `customer_location`, `customer_latitude`, `customer_longitude`
+- `labor_charge`, `labor_period`
+- `payment_method`, `payment_status` (always `demo_not_processed`; no payment is taken)
+- `complaint_photos_json`: validated photo names, MIME types, and sizes only; no image bytes or browser URLs
+- `status`: `submitted`, `accepted`, `completed`, or `cancelled`
+- `created_at`
+
+The customer submits a booking to the selected verified technician within 25 km. The technician inbox filters by the authenticated technician's own user ID and role. SQLite indexes support inbox and customer history lookups. The demo currently creates requests as `submitted`; technician acceptance and status updates are not implemented.
 
 ## Payments
 VME does not process payments or persist payment methods. Do not add a database for raw credit/debit card numbers, CVV, PINs, OTPs, or bank credentials. A future payment integration must use an approved provider-hosted checkout and store only the minimum non-sensitive provider references and transaction metadata needed by the application.
@@ -54,6 +72,7 @@ The current release keeps complaint photos as browser-local booking metadata onl
 ## Constraints and indexes
 - Foreign keys are enabled.
 - Sessions and verification/reset rows use cascading deletion with their user.
+- Booking records are deleted if the customer or assigned technician account is deleted.
 - Session and code expiry indexes support cleanup.
 - Username, email, phone, and registration IDs are unique.
 - Existing email-verified accounts are retained as registration-verified during schema migration.
