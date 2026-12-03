@@ -7,7 +7,7 @@ const test = require('node:test');
 const Database = require('better-sqlite3');
 const { AuthError, createAuthService } = require('./auth');
 
-test('authentication registration, verification, sessions, and password reset', async () => {
+test('authentication registration without required verification, sessions, and password reset', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vme-auth-test-'));
   const previousEnvironment = {
     VME_DB_PATH: process.env.VME_DB_PATH,
@@ -187,6 +187,23 @@ test('authentication registration, verification, sessions, and password reset', 
     assert.equal(sentEmails.length, 0);
     const registrationCookie = cookieFrom(emailNotConfigured.response, 'vme_verification');
     assert.ok(registrationCookie);
+    const activeCookie = cookieFrom(emailNotConfigured.response, 'vme_session');
+    assert.ok(activeCookie);
+    assert.equal(emailNotConfigured.body.user.emailVerified, false);
+    assert.equal(emailNotConfigured.body.user.phoneVerified, false);
+    assert.equal(emailNotConfigured.body.user.registrationVerified, true);
+    const activeSession = await request('/api/auth/me', undefined, {
+      method: 'GET',
+      cookie: activeCookie
+    });
+    assert.equal(activeSession.response.status, 200);
+    const unverifiedLogin = await request('/api/auth/login', {
+      emailOrPhone: 'user@example.test',
+      password: 'correct horse battery staple',
+      role: 'customer'
+    });
+    assert.equal(unverifiedLogin.response.status, 200);
+    assert.equal(unverifiedLogin.body.verificationRequired, undefined);
     assert.equal('developmentCode' in emailNotConfigured.body, false);
     const missingEmailProvider = await request('/api/auth/verification/send', { channel: 'email' }, {
       cookie: registrationCookie
@@ -389,7 +406,7 @@ test('authentication registration, verification, sessions, and password reset', 
       assert.deepEqual(migratedUser, {
         email_verified: 1,
         phone_verified: 0,
-        registration_verified: 0
+        registration_verified: 1
       });
       assert.equal(database.prepare('PRAGMA table_info(password_reset_codes)').all()
         .some(column => column.name === 'channel'), true);
@@ -653,23 +670,14 @@ test('authentication registration, verification, sessions, and password reset', 
       role: 'customer'
     });
     assert.equal(legacyLogin.response.status, 200);
-    assert.equal(legacyLogin.body.verificationRequired, true);
-    assert.equal(legacyLogin.body.verification.email.verified, true);
-    assert.equal(legacyLogin.body.verification.phone.verified, false);
-    const legacyVerificationCookie = cookieFrom(legacyLogin.response, 'vme_verification');
-    const legacyPhoneCode = await sendVerificationCode(legacyVerificationCookie, 'phone');
-    const legacyPhoneVerified = await verifyChannel(legacyVerificationCookie, 'phone', legacyPhoneCode);
-    assert.equal(legacyPhoneVerified.response.status, 200);
-    const legacyComplete = await request('/api/auth/verification/complete', {}, {
-      cookie: legacyVerificationCookie
+    assert.equal(legacyLogin.body.user.registrationVerified, true);
+    assert.equal(legacyLogin.body.user.phoneVerified, false);
+    const legacyCookie = cookieFrom(legacyLogin.response, 'vme_session');
+    const legacySession = await request('/api/auth/me', undefined, {
+      method: 'GET',
+      cookie: legacyCookie
     });
-    assert.equal(legacyComplete.response.status, 200);
-    const upgradedLegacyLogin = await request('/api/auth/login', {
-      emailOrPhone: 'legacy@example.test',
-      password: 'legacy secure password',
-      role: 'customer'
-    });
-    assert.equal(upgradedLegacyLogin.response.status, 200);
+    assert.equal(legacySession.response.status, 200);
     const upgradedDatabase = new Database(process.env.VME_DB_PATH);
     try {
       assert.equal(upgradedDatabase.prepare('SELECT password_algorithm FROM users WHERE id = ?')
@@ -749,6 +757,28 @@ test('authentication registration, verification, sessions, and password reset', 
     assert.equal(staleCode.response.status, 400);
     const resentVerification = await verifyChannel(expiryCookie, 'email', resentCode);
     assert.equal(resentVerification.response.status, 200);
+
+    const unverifiedResetRegistration = await request('/api/auth/register', {
+      name: 'Unverified Reset User',
+      username: 'unverified_reset_user',
+      email: 'unverified-reset@example.test',
+      phone: '+1 415 555 0142',
+      password: 'correct horse battery staple',
+      role: 'customer'
+    });
+    assert.equal(unverifiedResetRegistration.response.status, 201);
+    assert.equal(unverifiedResetRegistration.body.user.emailVerified, false);
+    const resetWithoutContactVerification = await request('/api/auth/password-reset/request', {
+      email: 'unverified-reset@example.test'
+    });
+    assert.equal(resetWithoutContactVerification.response.status, 202);
+    const unverifiedResetCode = sentEmails[sentEmails.length - 1].text.match(/\b\d{6}\b/)[0];
+    const completedUnverifiedReset = await request('/api/auth/password-reset/complete', {
+      email: 'unverified-reset@example.test',
+      code: unverifiedResetCode,
+      password: 'a new unverified contact passphrase'
+    });
+    assert.equal(completedUnverifiedReset.response.status, 200);
   } finally {
     await new Promise(resolve => server.close(resolve));
     await auth.close();

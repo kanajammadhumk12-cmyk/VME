@@ -1,7 +1,7 @@
 # VME Product Requirements Document
 
 ## Summary
-VME (Vehicle Mechanic Electrician) is an on-demand vehicle assistance application for customers and verified mechanics or electricians. It supports emergency and scheduled service requests for bikes, scooters, cars, EVs, and commercial vehicles.
+VME (Vehicle Mechanic Electrician) is an on-demand vehicle assistance application for customers and registered mechanics or electricians. It supports emergency and scheduled service requests for bikes, scooters, cars, EVs, and commercial vehicles.
 
 ## Users
 - **Customers:** browse services, select vehicle and issue details, share a location, compare nearby technicians, and submit a booking.
@@ -16,11 +16,11 @@ VME (Vehicle Mechanic Electrician) is an on-demand vehicle assistance applicatio
 - Do not link or save customer bank accounts for payments; bank authentication must remain on an approved provider or bank page.
 - For EV requests, collect registration number, issue type, and a required complaint photo while applying EV-specific safety guidance.
 - Require at least one complaint photo for every vehicle booking. The customer may take it with the mobile camera or select up to five JPG, PNG, or WebP images; attach the photo metadata to the demo booking and mark it as shared with the selected mechanic or electrician.
-- Require independent email and mobile verification for registration, and support password reset through either verified contact channel.
-- Use Brevo-compatible SMTP for email codes and Twilio Verify for SMS codes; never expose or store raw verification codes.
+- Allow users to register and sign in without email or mobile verification; collect both contacts for account communication and recovery.
+- Support optional password recovery and contact changes through codes sent with configured SMTP or Twilio Verify; never expose or store raw verification codes.
 - Support multiple independent customer, mechanic, and electrician accounts, with a single assigned role per account and separate sessions.
-- Allow customer accounts to search verified mechanic or electrician accounts within 25 km.
-- Persist customer booking details in SQLite and deliver each booking to the selected, verified nearby mechanic or electrician's authenticated inbox.
+- Allow customer accounts to search registered mechanic or electrician accounts within 25 km.
+- Persist customer booking details in SQLite and deliver each booking to the selected, registered nearby mechanic or electrician's authenticated inbox.
 - Never expose technician email addresses or phone numbers in directory responses.
 - Preserve static demo and mock-only behavior until a real booking or live-tracking service is implemented.
 
@@ -28,10 +28,10 @@ VME (Vehicle Mechanic Electrician) is an on-demand vehicle assistance applicatio
 1. Customer registration requires name, username, email, phone, password, and role.
 2. Mechanic/electrician registration requires valid latitude and longitude.
 3. Passwords are at least 12 characters and at most 128 characters.
-4. Email and SMS registration challenges expire after five minutes, allow at most five incorrect attempts, and enforce a 60-second resend cooldown. Password reset codes expire after ten minutes.
-5. Registration cannot create a full application session until both email and mobile are verified; each role uses the same verification policy.
+4. Registration creates an active account and session without sending email or SMS codes or requiring provider configuration.
+5. Password reset codes expire after ten minutes, allow at most five incorrect attempts, and enforce a 60-second resend cooldown.
 6. Users can sign in with their registered email or mobile number, with the account role checked server-side.
-7. Twilio Verify handles mobile code generation and checking; a missing provider configuration or failed delivery is surfaced without a development-code fallback.
+7. Email/SMS providers are optional for registration and sign-in; missing provider configuration is surfaced only when an optional code-based recovery or contact-change feature is requested.
 8. Sessions are server-backed and expire after 12 hours or seven days with Remember Me.
 9. Technician directory requires an authenticated customer session.
 10. Invalid, cross-origin, oversized, and malformed authentication requests receive explicit errors.

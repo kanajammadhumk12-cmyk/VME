@@ -2786,11 +2786,11 @@ async function loadAccountSecurityStatus() {
     if (emailValue) emailValue.textContent = result.user.email;
     if (phoneValue) phoneValue.textContent = `+${result.user.phone}`;
     if (emailStatus) {
-      emailStatus.textContent = result.user.emailVerified ? 'Verified' : 'Unverified';
+      emailStatus.textContent = result.user.emailVerified ? 'Verified' : 'Not verified (optional)';
       emailStatus.classList.toggle('is-verified', result.user.emailVerified);
     }
     if (phoneStatus) {
-      phoneStatus.textContent = result.user.phoneVerified ? 'Verified' : 'Unverified';
+      phoneStatus.textContent = result.user.phoneVerified ? 'Verified' : 'Not verified (optional)';
       phoneStatus.classList.toggle('is-verified', result.user.phoneVerified);
     }
     const otpArea = document.getElementById('securityContactOtpArea');
@@ -3215,8 +3215,8 @@ function applyAuthenticatedUser(user) {
   if (topNavName) topNavName.textContent = user.name;
   if (drawerRole) {
     drawerRole.textContent = user.registrationId
-      ? `Verified ${user.role} • ${user.registrationId}`
-      : `Verified ${user.role} account`;
+      ? `${user.role} • ${user.registrationId}`
+      : `${user.role} account`;
   }
   if (connectedGoogleEmail) connectedGoogleEmail.textContent = user.email;
   renderProfileView();
@@ -3237,17 +3237,7 @@ async function initializeAuthentication() {
     }
 
     state.isLoggedIn = false;
-    try {
-      const verification = await authApiRequest('/api/auth/verification/status');
-      showVerificationScreen(verification);
-      return;
-    } catch (verificationError) {
-      if (verificationError.status !== 401) throw verificationError;
-    }
-
-    openAuthModal('login');
   } catch (error) {
-    openAuthModal('login');
     if (error.status !== 401) showToast(error.message, 'error');
     console.warn('Initial session check skipped:', error.message);
   }
@@ -3517,11 +3507,6 @@ window.handleLoginSubmit = async function(e) {
   }
   try {
     const result = await authApiRequest('/api/auth/login', { emailOrPhone, password, role, rememberMe });
-    if (result.verificationRequired) {
-      showVerificationScreen(result);
-      showToast(result.message, 'info');
-      return;
-    }
     applyAuthenticatedUser(result.user);
     closeAuthModal();
     showToast(`Welcome back, ${result.user.name}.`, 'success');
@@ -3637,8 +3622,9 @@ window.handleRegisterSubmit = async function(e) {
         specializations: document.getElementById(`${rolePrefix}Specializations`).value
       } : {})
     });
-    showVerificationScreen(result);
-    showToast(result.message, 'success');
+    applyAuthenticatedUser(result.user);
+    closeAuthModal();
+    showToast(`Welcome to VME, ${result.user.name}.`, 'success');
   } catch (error) {
     showToast(error.message, 'error');
   } finally {

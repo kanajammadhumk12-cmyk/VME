@@ -10,7 +10,7 @@
 ## Application shell
 - Fixed top navigation with brand, role indicator, theme control, profile, and menu.
 - Side drawer for dashboard, orders, offers, contact, help, reviews, settings, and account actions.
-- Main content area with home, service wizard, orders, offers, contact, help, reviews, and settings views.
+- Main content area with home, service wizard, orders, offers, contact, help, reviews, and settings views. Guests can browse the public app without a forced login dialog.
 - Responsive CSS in `frontend/css/style.css`.
 
 ## Booking flow
@@ -26,8 +26,9 @@ Payment methods are prototype-only. Show Indian UPI and bank net-banking options
 
 ## States
 - `guest`, `customer`, `mechanic`, and `electrician` authentication states.
-- Registration presents separate email and mobile verification cards with independent status, send/resend cooldowns, expiry countdowns, editable unverified contacts, six-digit OTP entry, and clear success/error feedback. Both channels must be verified before entering the application.
-- OTP entry supports one-time-code autofill, digit movement, paste, and backspace on narrow mobile screens; verification remains server-side and never depends on browser storage.
+- Registration signs users in immediately without email or mobile verification. The email and phone fields are collected for account contact and recovery only.
+- Protected booking and account actions request sign-in when needed; opening the app does not force authentication.
+- Optional code entry for password recovery and contact changes remains server-side and never depends on browser storage.
 - Booking draft state is held in browser JavaScript and should move to server persistence before production.
 - Loading, empty, invalid, expired, denied, and success states must use visible feedback.
 - Theme preference is stored in local storage.

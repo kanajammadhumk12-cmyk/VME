@@ -80,7 +80,7 @@ function safeUser(user) {
     role: user.role,
     emailVerified: user.email_verified === 1,
     phoneVerified: user.phone_verified === 1,
-    registrationVerified: user.email_verified === 1 && user.phone_verified === 1
+    registrationVerified: user.registration_verified === 1
   };
 }
 
@@ -155,10 +155,6 @@ function normalizeRegistration(body) {
   const phone = rawPhone.replace(/\D/g, '');
   const password = typeof body.password === 'string' ? body.password : '';
   const role = typeof body.role === 'string' ? body.role.trim().toLowerCase() : '';
-  const verificationChannel = typeof body.verificationChannel === 'string'
-    ? body.verificationChannel.trim().toLowerCase()
-    : 'email';
-
   if (name.length < 2 || name.length > 100) throw new AuthError(400, 'Enter a name between 2 and 100 characters.');
   if (!/^[a-z0-9_.-]{3,30}$/.test(username)) throw new AuthError(400, 'Username must be 3–30 characters and use letters, numbers, dots, underscores, or hyphens.');
   if (!isValidEmail(email)) throw new AuthError(400, 'Enter a valid email address.');
@@ -167,9 +163,6 @@ function normalizeRegistration(body) {
   }
   if (password.length < 12 || password.length > 128) throw new AuthError(400, 'Password must be between 12 and 128 characters.');
   if (!VALID_ROLES.has(role)) throw new AuthError(400, 'Select a valid account type.');
-  if (!['email', 'phone'].includes(verificationChannel)) {
-    throw new AuthError(400, 'Choose email or mobile phone for the verification code.');
-  }
   const coordinates = normalizeTechnicianLocation(body, role);
   const technicianProfile = normalizeTechnicianProfile(body, role);
 
@@ -181,7 +174,6 @@ function normalizeRegistration(body) {
     phoneE164,
     password,
     role,
-    verificationChannel,
     ...coordinates,
     ...technicianProfile
   };
@@ -370,12 +362,9 @@ function migrateAuthDatabase(database) {
     pending_phone: 'TEXT'
   });
   database.exec(`
-    UPDATE users
-    SET registration_verified = CASE
-      WHEN email_verified = 1 AND phone_verified = 1 THEN 1 ELSE 0
-    END
+    UPDATE users SET registration_verified = 1
   `);
-  database.exec('DELETE FROM auth_sessions WHERE user_id IN (SELECT id FROM users WHERE registration_verified = 0)');
+  database.exec('DELETE FROM verification_sessions');
   addMissingColumns(database, 'password_reset_codes', {
     channel: "TEXT NOT NULL DEFAULT 'email'"
   });
@@ -668,8 +657,7 @@ function createAuthService({
     `, [tokenHash]);
 
     if (!session) return null;
-    if (session.expires_at <= Date.now() ||
-        session.email_verified !== 1 || session.phone_verified !== 1 || session.registration_verified !== 1) {
+    if (session.expires_at <= Date.now() || session.registration_verified !== 1) {
       await execute('DELETE FROM auth_sessions WHERE token_hash = ?', [tokenHash]);
       return null;
     }
@@ -746,7 +734,7 @@ function createAuthService({
       SELECT id FROM users WHERE email = ? OR LOWER(username) = LOWER(?) OR phone = ?
     `, [input.email, input.username, input.phone]);
     if (duplicate) {
-      throw new AuthError(409, 'An account already exists with that email, username, or phone number. Sign in to continue verification.');
+      throw new AuthError(409, 'An account already exists with that email, username, or phone number. Sign in to continue.');
     }
 
     const { hash: passwordHash, salt: passwordSalt, algorithm: passwordAlgorithm } = await hashPassword(input.password);
@@ -760,7 +748,7 @@ function createAuthService({
           INSERT INTO users (
             id, registration_id, full_name, username, email, phone, password_hash, password_salt,
             password_algorithm, role, latitude, longitude, registration_verified, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
         `, [
           userId,
           registrationId,
@@ -800,10 +788,11 @@ function createAuthService({
       throw error;
     }
 
+    createSession(userId, res);
     createVerificationSession(userId, res);
     const user = await first('SELECT * FROM users WHERE id = ?', [userId]);
     sendJson(res, 201, {
-      message: 'Account created. Verify your email address and mobile number before continuing.',
+      message: 'Account created. Email and mobile verification are optional.',
       ...await registrationStatus(user)
     });
   }
@@ -884,11 +873,6 @@ function createAuthService({
 
     transaction(() => {
       execute(`UPDATE users SET ${channel}_verified = 1 WHERE id = ?`, [user.id]);
-      execute(`
-        UPDATE users SET registration_verified =
-          CASE WHEN email_verified = 1 AND phone_verified = 1 THEN 1 ELSE 0 END
-        WHERE id = ?
-      `, [user.id]);
       execute(`DELETE FROM ${table} WHERE user_id = ?`, [user.id]);
     });
     return first('SELECT * FROM users WHERE id = ?', [user.id]);
@@ -1019,17 +1003,6 @@ function createAuthService({
       throw new AuthError(403, 'That account does not have the selected role.');
     }
 
-    if (!userHasBothVerifications(user)) {
-      execute('DELETE FROM verification_sessions WHERE user_id = ?', [user.id]);
-      createVerificationSession(user.id, res);
-      sendJson(res, 200, {
-        verificationRequired: true,
-        message: 'Verify both registered contact methods to sign in.',
-        ...await registrationStatus(user)
-      });
-      return;
-    }
-
     if (user.password_algorithm !== 'bcrypt') {
       const upgraded = await hashPassword(password);
       await execute(`
@@ -1060,8 +1033,6 @@ function createAuthService({
   }
 
   async function sendPasswordResetForUser(user, channel) {
-    if (user[`${channel}_verified`] !== 1) return;
-
     const previousCode = await first(`
       SELECT sent_at FROM password_reset_codes WHERE user_id = ?
     `, [user.id]);
@@ -1115,9 +1086,9 @@ function createAuthService({
       `SELECT * FROM users WHERE ${channel === 'email' ? 'email = ?' : 'phone = ?'}`,
       [channel === 'email' ? normalizedEmail : normalizedPhone]
     );
-    if (user?.[`${channel}_verified`] === 1) await sendPasswordResetForUser(user, channel);
+    if (user) await sendPasswordResetForUser(user, channel);
     sendJson(res, 202, {
-      message: `If a verified account exists for this ${channel === 'email' ? 'email address' : 'mobile number'}, a reset code has been sent.`
+      message: `If an account exists for this ${channel === 'email' ? 'email address' : 'mobile number'}, a reset code has been sent.`
     });
   }
 
@@ -1148,7 +1119,7 @@ function createAuthService({
       SELECT * FROM password_reset_codes WHERE user_id = ?
     `, [user.id]);
 
-    if (!user || user[`${channel}_verified`] !== 1 || !reset || reset.channel !== channel) {
+    if (!user || !reset || reset.channel !== channel) {
       throw new AuthError(400, 'The reset code is invalid or expired.');
     }
     if (reset.expires_at <= Date.now()) {
