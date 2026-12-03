@@ -2,6 +2,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const { AuthError, createAuthService } = require('./auth');
 
 const PORT = Number(process.env.PORT || 3000);
@@ -25,14 +26,14 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
 
 const auth = createAuthService();
 
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, headOnly = false) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store'
   });
-  res.end(body);
+  res.end(headOnly ? undefined : body);
 }
 
 function parseRequestUrl(req, res) {
@@ -66,7 +67,7 @@ async function handleAuthRequest(req, res) {
 }
 
 function handleApiRequest(requestUrl, res) {
-  if (requestUrl.pathname.startsWith('/api/')) {
+  if (requestUrl.pathname === '/api' || requestUrl.pathname.startsWith('/api/')) {
     sendJson(res, 404, { error: 'API endpoint not found.' });
     return true;
   }
@@ -107,6 +108,26 @@ function resolveStaticFile(pathname, res) {
   return filePath;
 }
 
+function sendStaticContent(req, res, contentType, content, contentEncoding = null) {
+  const headers = {
+    'Content-Type': contentType,
+    'Content-Length': content.length,
+    Vary: 'Accept-Encoding'
+  };
+  if (contentEncoding) headers['Content-Encoding'] = contentEncoding;
+  res.writeHead(200, headers);
+  res.end(req.method === 'HEAD' ? undefined : content);
+}
+
+function acceptsGzip(req) {
+  return (req.headers['accept-encoding'] || '').split(',').some(coding => {
+    const [encoding, ...parameters] = coding.trim().split(';');
+    if (encoding.toLowerCase() !== 'gzip') return false;
+    const quality = parameters.find(parameter => /^q=/i.test(parameter.trim()));
+    return !quality || Number(quality.trim().slice(2)) > 0;
+  });
+}
+
 function sendStaticFile(req, res, filePath, error, content) {
   if (error) {
     if (error.code === 'ENOENT' || error.code === 'EISDIR') {
@@ -119,11 +140,21 @@ function sendStaticFile(req, res, filePath, error, content) {
   }
 
   const contentType = MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
-  res.writeHead(200, {
-    'Content-Type': contentType,
-    'Content-Length': content.length
+  const isCompressible = contentType.startsWith('text/') ||
+    ['application/javascript', 'application/json', 'image/svg+xml'].includes(contentType.split(';')[0]);
+  if (!isCompressible || !acceptsGzip(req)) {
+    sendStaticContent(req, res, contentType, content);
+    return;
+  }
+
+  zlib.gzip(content, (compressionError, compressedContent) => {
+    if (compressionError) {
+      console.error('Static file compression failed:', compressionError.code || compressionError.message);
+      sendText(res, 500, '500 Server Error');
+      return;
+    }
+    sendStaticContent(req, res, contentType, compressedContent, 'gzip');
   });
-  res.end(req.method === 'HEAD' ? undefined : content);
 }
 
 function serveStaticFile(req, res, requestUrl) {
@@ -147,14 +178,14 @@ async function handleRequest(req, res) {
   res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=(self)');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://cdn.jsdelivr.net https://images.unsplash.com; connect-src 'self'"
+    "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://cdn.jsdelivr.net https://images.unsplash.com; connect-src 'self'"
   );
 
   const requestUrl = parseRequestUrl(req, res);
   if (!requestUrl) return;
 
-  if (requestUrl.pathname === '/healthz' && req.method === 'GET') {
-    sendJson(res, 200, { status: 'ok', service: 'vme' });
+  if (requestUrl.pathname === '/healthz' && ['GET', 'HEAD'].includes(req.method)) {
+    sendJson(res, 200, { status: 'ok', service: 'vme' }, req.method === 'HEAD');
     return;
   }
 
