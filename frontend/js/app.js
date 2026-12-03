@@ -66,6 +66,8 @@ const state = {
     evIssueId: '',
     registrationNumber: '',
     attachments: [],
+    complaintPhotos: [],
+    complaintPhotoUrls: [],
     laborCharge: null,
     laborPeriod: null,
     problemDescription: '',
@@ -598,6 +600,11 @@ function initBookingWizard() {
   if (prevBtn) {
     prevBtn.addEventListener('click', handleWizardPrev);
   }
+
+  const mediaInput = document.getElementById('serviceMediaInput');
+  if (mediaInput) {
+    mediaInput.addEventListener('change', handleComplaintPhotoSelection);
+  }
 }
 
 function handleWizardNext() {
@@ -626,6 +633,68 @@ function hasBookingSelection(value, message) {
   return false;
 }
 
+function revokeComplaintPhotoUrls() {
+  state.bookingDraft.complaintPhotoUrls.forEach(url => URL.revokeObjectURL(url));
+  state.bookingDraft.complaintPhotoUrls = [];
+}
+
+function handleComplaintPhotoSelection(event) {
+  const files = Array.from(event.target.files || []);
+  const allowedTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+  const invalidType = files.find(file => !allowedTypes.has(file.type));
+  if (invalidType) {
+    event.target.value = '';
+    revokeComplaintPhotoUrls();
+    state.bookingDraft.attachments = [];
+    state.bookingDraft.complaintPhotos = [];
+    renderComplaintPhotoPreview();
+    showToast('Only JPG, PNG, or WebP complaint photos are allowed.', 'error');
+    return;
+  }
+  if (files.length > 5) {
+    event.target.value = '';
+    revokeComplaintPhotoUrls();
+    state.bookingDraft.attachments = [];
+    state.bookingDraft.complaintPhotos = [];
+    renderComplaintPhotoPreview();
+    showToast('You can attach up to 5 complaint photos.', 'error');
+    return;
+  }
+  const oversizedFile = files.find(file => file.size > 5 * 1024 * 1024);
+  if (oversizedFile) {
+    event.target.value = '';
+    revokeComplaintPhotoUrls();
+    state.bookingDraft.attachments = [];
+    state.bookingDraft.complaintPhotos = [];
+    renderComplaintPhotoPreview();
+    showToast('Each complaint photo must be 5 MB or smaller.', 'error');
+    return;
+  }
+
+  revokeComplaintPhotoUrls();
+  state.bookingDraft.attachments = files.map(file => file.name);
+  state.bookingDraft.complaintPhotos = files.map(file => ({ name: file.name, type: file.type, size: file.size }));
+  state.bookingDraft.complaintPhotoUrls = files.map(file => URL.createObjectURL(file));
+  renderComplaintPhotoPreview();
+}
+
+function renderComplaintPhotoPreview() {
+  const preview = document.getElementById('servicePhotoPreview');
+  if (!preview) return;
+
+  if (!state.bookingDraft.complaintPhotoUrls.length) {
+    preview.innerHTML = '<span class="complaint-photo-empty">No complaint photo selected.</span>';
+    return;
+  }
+
+  preview.innerHTML = state.bookingDraft.complaintPhotoUrls.map((url, index) => `
+    <figure class="complaint-photo-item">
+      <img src="${url}" alt="Complaint photo ${index + 1}: ${escapeHTML(state.bookingDraft.complaintPhotos[index]?.name || 'vehicle issue')}">
+      <figcaption>${escapeHTML(state.bookingDraft.complaintPhotos[index]?.name || `Photo ${index + 1}`)}</figcaption>
+    </figure>
+  `).join('');
+}
+
 function prepareBookingPaymentStep() {
   const descInput = document.getElementById('serviceProblemDescInput');
   const locationInput = document.getElementById('serviceLocationInput');
@@ -634,10 +703,13 @@ function prepareBookingPaymentStep() {
   if (descInput) state.bookingDraft.problemDescription = descInput.value;
   if (locationInput) state.bookingDraft.location = locationInput.value.trim();
   if (registrationInput) state.bookingDraft.registrationNumber = registrationInput.value.trim();
-  if (mediaInput) state.bookingDraft.attachments = Array.from(mediaInput.files || []).map(file => file.name);
+  if (mediaInput && mediaInput.files.length) {
+    state.bookingDraft.attachments = Array.from(mediaInput.files).map(file => file.name);
+  }
   if (!hasBookingSelection(state.bookingDraft.location, 'Please enter a service location.')) return false;
   if (state.bookingDraft.vehicleType.startsWith('ev_') &&
       !hasBookingSelection(state.bookingDraft.registrationNumber, 'Please enter the EV registration number.')) return false;
+  if (!hasBookingSelection(state.bookingDraft.attachments.length, 'Please take or select at least one complaint photo.')) return false;
 
   const labor = getLaborRate();
   state.bookingDraft.laborCharge = labor.amount;
@@ -1118,7 +1190,8 @@ function renderStep5ReportAndLocation() {
   if (descInput) descInput.value = state.bookingDraft.problemDescription;
   if (registrationInput) registrationInput.value = state.bookingDraft.registrationNumber;
   if (registrationGroup) registrationGroup.hidden = !isEV;
-  if (mediaGroup) mediaGroup.hidden = !isEV;
+  if (mediaGroup) mediaGroup.hidden = false;
+  renderComplaintPhotoPreview();
 
   updateTechnicianTypeCards(techMechanicCard, techElectricianCard);
   void loadNearbyTechnicians();
@@ -1263,16 +1336,99 @@ window.detectCurrentGPS = function() {
 };
 
 // Step 6: Payment Methods
+const PAYMENT_METHOD_LABELS = {
+  upi_gpay: 'Google Pay (UPI)',
+  upi_phonepe: 'PhonePe (UPI)',
+  upi_paytm: 'Paytm UPI / Wallet',
+  upi_bhim: 'BHIM UPI',
+  card_debit: 'Debit Card',
+  card_credit: 'Credit Card',
+  netbanking: 'Indian Bank Net Banking',
+  cash_on_request: 'Cash on Request'
+};
+
+const RAZORPAY_NETBANKING_BANKS = [
+  ['AIRP', 'Airtel Payments Bank'],
+  ['ALLA', 'Allahabad Bank'],
+  ['AUBL', 'AU Small Finance Bank'],
+  ['BARB_R', 'Bank of Baroda - Retail Banking'],
+  ['BBKM', 'Bank of Bahrain and Kuwait'],
+  ['BDBL', 'Bandhan Bank'],
+  ['BKDN', 'Dena Bank'],
+  ['BKID', 'Bank of India - Retail Banking'],
+  ['CBIN', 'Central Bank of India'],
+  ['CIUB', 'City Union Bank'],
+  ['CNRB', 'Canara Bank'],
+  ['CORP', 'Corporation Bank'],
+  ['COSB', 'Cosmos Co-operative Bank'],
+  ['CSBK', 'Catholic Syrian Bank'],
+  ['DBSS', 'Development Bank of Singapore'],
+  ['DCBL', 'DCB Bank'],
+  ['DEUT', 'Deutsche Bank'],
+  ['DLXB', 'Dhanlaxmi Bank'],
+  ['ESAF', 'ESAF Small Finance Bank'],
+  ['ESFB', 'Equitas Small Finance Bank'],
+  ['FDRL', 'Federal Bank'],
+  ['HDFC', 'HDFC Bank'],
+  ['HSBC', 'HSBC'],
+  ['IBKL', 'IDBI'],
+  ['ICIC', 'ICICI Bank'],
+  ['IDFB', 'IDFC FIRST Bank'],
+  ['IDIB', 'Indian Bank'],
+  ['INDB', 'Indusind Bank'],
+  ['IOBA', 'Indian Overseas Bank'],
+  ['JAKA', 'Jammu and Kashmir Bank'],
+  ['JSBP', 'Janata Sahakari Bank (Pune)'],
+  ['JSFB', 'Jana Small Finance Bank'],
+  ['KARB', 'Karnataka Bank'],
+  ['KCCB', 'The Kalupur Commercial Co-Operative Bank'],
+  ['KJSB', 'Kalyan Janata Sahakari Bank'],
+  ['KKBK', 'Kotak Mahindra Bank'],
+  ['KVBL', 'Karur Vysya Bank'],
+  ['LAVB_R', 'Lakshmi Vilas Bank - Retail Banking'],
+  ['MAHB', 'Bank of Maharashtra'],
+  ['MSNU', 'Mehsana Urban Bank'],
+  ['NESF', 'North East Small Finance Bank'],
+  ['NKGS', 'NKGSB Co-operative Bank'],
+  ['NSPB', 'NSDL Payments Bank'],
+  ['ORBC', 'Oriental Bank of Commerce'],
+  ['PMCB', 'Punjab & Maharashtra Co-operative Bank'],
+  ['PSIB', 'Punjab & Sind Bank'],
+  ['PUNB_R', 'Punjab National Bank - Retail Banking'],
+  ['RATN', 'RBL Bank'],
+  ['SRCB', 'Saraswat Co-operative Bank'],
+  ['SBBJ', 'State Bank of Bikaner and Jaipur'],
+  ['SBHY', 'State Bank of Hyderabad'],
+  ['SBIN', 'State Bank of India'],
+  ['SBMY', 'State Bank of Mysore'],
+  ['SBTR', 'State Bank of Travancore'],
+  ['SCBL', 'Standard Chartered Bank'],
+  ['SIBL', 'South Indian Bank'],
+  ['STBP', 'State Bank of Patiala'],
+  ['SURY', 'Suryoday Small Finance Bank'],
+  ['SVCB', 'Shamrao Vithal Co-operative Bank'],
+  ['SYNB', 'Syndicate Bank'],
+  ['TJSB', 'Thane Janata Sahakari Bank'],
+  ['TMBL', 'Tamilnadu Mercantile Bank'],
+  ['TNSC', 'Tamilnadu State Apex Co-operative Bank'],
+  ['UBIN', 'Union Bank of India'],
+  ['UCBA', 'UCO Bank'],
+  ['UTBI', 'United Bank of India'],
+  ['UTIB', 'Axis Bank'],
+  ['VARA', 'Varachha Co-operative Bank Limited'],
+  ['YESB', 'Yes Bank']
+];
+
 function renderStep6PaymentMethods() {
   const methods = [
-    { id: 'upi_gpay', icon: 'smartphone', title: 'Google Pay (UPI)', desc: 'Instant 1-click UPI authorization' },
-    { id: 'upi_phonepe', icon: 'wallet-cards', title: 'PhonePe (UPI)', desc: 'Scan QR or enter UPI ID' },
-    { id: 'upi_paytm', icon: 'wallet-cards', title: 'Paytm UPI / Wallet', desc: 'Paytm balance, UPI & Postpaid' },
-    { id: 'upi_bhim', icon: 'landmark', title: 'BHIM UPI', desc: 'Direct bank authorization via NPCI' },
-    { id: 'card_debit', icon: 'credit-card', title: 'Debit Card', desc: 'Visa, Mastercard, RuPay with OTP' },
-    { id: 'card_credit', icon: 'credit-card', title: 'Credit Card', desc: 'No cost EMI & reward points eligible' },
-    { id: 'netbanking', icon: 'landmark', title: 'Net Banking', desc: 'HDFC, ICICI, SBI, Axis & all 50+ banks' },
-    { id: 'cash_on_request', icon: 'banknote', title: 'Cash on Request (Pay After)', desc: 'Pay cash or UPI directly after service completion' }
+    { id: 'upi_gpay', icon: 'smartphone', title: 'Google Pay (UPI)', desc: 'Prototype option; payment processing is not enabled' },
+    { id: 'upi_phonepe', icon: 'wallet-cards', title: 'PhonePe (UPI)', desc: 'Prototype option; payment processing is not enabled' },
+    { id: 'upi_paytm', icon: 'wallet-cards', title: 'Paytm UPI / Wallet', desc: 'Prototype option; payment processing is not enabled' },
+    { id: 'upi_bhim', icon: 'landmark', title: 'BHIM UPI', desc: 'Prototype option; payment processing is not enabled' },
+    { id: 'card_debit', icon: 'credit-card', title: 'Debit Card', desc: 'Would be handled by a payment provider; not enabled' },
+    { id: 'card_credit', icon: 'credit-card', title: 'Credit Card', desc: 'Would be handled by a payment provider; not enabled' },
+    { id: 'netbanking', icon: 'landmark', title: 'Indian Bank Net Banking', desc: `${RAZORPAY_NETBANKING_BANKS.length} banks on Razorpay's published list; demo only` },
+    { id: 'cash_on_request', icon: 'banknote', title: 'Cash on Request (Pay After)', desc: 'Prototype option; payment processing is not enabled' }
   ];
 
   const grid = document.getElementById('paymentMethodsGrid');
@@ -1284,7 +1440,12 @@ function renderStep6PaymentMethods() {
     quote.innerHTML = `<strong>Labor charge: ₹${labor.amount}</strong> · ${labor.period}<br>Parts/materials are separate and require your approval before work starts.`;
   }
 
-  grid.innerHTML = methods.map(m => {
+  grid.innerHTML = `
+    <p class="payment-demo-notice" role="note">
+      Payment choices are for demonstration only. VME does not process payments here.
+      Never enter card numbers, CVV, PINs, OTPs, or bank login details in VME.
+    </p>
+    ${methods.map(m => {
     const isSelected = state.bookingDraft.paymentMethod === m.id;
     return `
       <div class="payment-method-card ${isSelected ? 'selected' : ''}" onclick="selectPaymentMethod('${m.id}')">
@@ -1292,13 +1453,23 @@ function renderStep6PaymentMethods() {
         <div class="pay-info">
           <div class="pay-title">${m.title}</div>
           <div class="pay-desc">${m.desc}</div>
+          ${m.id === 'netbanking' ? `
+            <details class="supported-banks-list" onclick="event.stopPropagation()">
+              <summary>Show all ${RAZORPAY_NETBANKING_BANKS.length} listed banks</summary>
+              <ul>
+                ${RAZORPAY_NETBANKING_BANKS.map(([code, name]) => `<li>${name} <span>(${code})</span></li>`).join('')}
+              </ul>
+              <p>Display-only list from <a href="https://razorpay.com/docs/payments/payment-methods/netbanking/" target="_blank" rel="noopener noreferrer">Razorpay's published documentation</a>. Actual availability may vary; VME does not process payments.</p>
+            </details>
+          ` : ''}
         </div>
         <div style="margin-left: auto; font-size: 1.1rem; color: var(--emerald);">
           ${isSelected ? '●' : '○'}
         </div>
       </div>
     `;
-  }).join('');
+  }).join('')}
+  `;
 }
 
 window.selectPaymentMethod = function(methodId) {
@@ -1349,14 +1520,16 @@ function completeBookingSubmission() {
     issueType: isEV ? state.bookingDraft.evIssueType : null,
     registrationNumber: state.bookingDraft.registrationNumber,
     attachments: [...state.bookingDraft.attachments],
+    complaintPhotos: state.bookingDraft.complaintPhotos.map(photo => ({ ...photo })),
     problemDescription: state.bookingDraft.problemDescription,
     laborCharge: labor.amount,
     laborPeriod: labor.period,
     technician: assignedTech,
     location: state.bookingDraft.location,
-    paymentMethod: state.bookingDraft.paymentMethod,
+    paymentMethod: PAYMENT_METHOD_LABELS[state.bookingDraft.paymentMethod] || 'Demo payment method',
+    paymentStatus: 'demo_not_processed',
     messages: [
-      { sender: 'tech', text: `Hi! I have accepted your request for ${state.bookingDraft.problemName}. Heading your way right now!`, time: 'Just now' }
+      { sender: 'tech', text: `Hi! I have accepted your request for ${state.bookingDraft.problemName} and received ${state.bookingDraft.attachments.length} complaint photo${state.bookingDraft.attachments.length === 1 ? '' : 's'}. Heading your way right now!`, time: 'Just now' }
     ]
   };
 
@@ -1386,6 +1559,14 @@ function renderStep7Congratulations() {
       <div class="settings-card" style="max-width: 520px; margin: 1rem auto; text-align: left;">
         <strong>Labor charge: ₹${state.activeOrder.laborCharge}</strong> · ${state.activeOrder.laborPeriod}<br>
         Parts and materials are separate. The technician will confirm any required parts and get your approval before starting work.
+      </div>
+      <p class="payment-demo-notice" role="status" style="max-width: 520px; margin: 1rem auto; text-align: left;">
+        <strong>Demo payment: Not processed — no money was charged.</strong><br>
+        Selected method: ${escapeHTML(state.activeOrder.paymentMethod)}. No card or bank details were collected.
+      </p>
+      <div class="settings-card complaint-photo-summary" style="max-width: 520px; margin: 1rem auto; text-align: left;">
+        <strong>Complaint photos sent to ${escapeHTML(tech.role)}:</strong>
+        <div>${state.activeOrder.attachments.map(name => escapeHTML(name)).join('<br>') || 'No photo attached'}</div>
       </div>
 
       <!-- Assigned Technician Card -->
@@ -1820,6 +2001,9 @@ function renderOrdersList(filter = 'active') {
             <span class="cat-badge-pill" style="background: rgba(16, 185, 129, 0.2); color: var(--emerald);">● ACTIVE DISPATCH</span>
             <h2 style="font-size: 1.35rem; font-weight: 800; margin-top: 6px;">${order.problem}</h2>
             <div style="font-size: 0.85rem; color: var(--text-secondary);">${order.vehicle} • ID: ${order.id}</div>
+            <div style="font-size: 0.82rem; color: var(--text-secondary); margin-top: 6px;">
+              Complaint photos shared with ${escapeHTML(order.technician.role)}: ${order.attachments?.length || 0}
+            </div>
           </div>
           <div style="text-align: right;">
             <div style="font-size: 1.25rem; font-weight: 800; color: var(--emerald);">${order.laborCharge == null ? 'Labor quote pending' : `₹${order.laborCharge} labor`}</div>
@@ -2340,7 +2524,7 @@ function renderProfileView() {
   // Saved Payment Methods
   const paymentsList = document.getElementById('profilePaymentMethodsList');
   if (paymentsList) {
-    paymentsList.innerHTML = u.paymentMethods.map(pm => `
+    paymentsList.innerHTML = u.paymentMethods.length ? u.paymentMethods.map(pm => `
       <div class="problem-card-item" style="padding: 10px 14px; margin-bottom: 8px;">
         <div style="display: flex; align-items: center; gap: 10px;">
           ${renderIconImage(pm.type === 'UPI' ? 'smartphone' : 'credit-card')}
@@ -2351,7 +2535,7 @@ function renderProfileView() {
         </div>
         <button class="btn-secondary" style="padding: 4px 8px; font-size: 0.75rem;" data-remove-payment="${escapeHTML(pm.id)}">Remove</button>
       </div>
-    `).join('');
+    `).join('') : '<p class="payment-demo-notice" role="note">No payment methods are saved. VME does not store card or bank credentials.</p>';
     paymentsList.querySelectorAll('[data-remove-payment]').forEach(button => {
       button.addEventListener('click', () => window.removePaymentMethod(button.dataset.removePayment));
     });
@@ -2411,23 +2595,6 @@ window.removePaymentMethod = function(id) {
   state.currentUser.paymentMethods = state.currentUser.paymentMethods.filter(p => p.id !== id);
   renderProfileView();
   showToast('Payment method removed.', 'info');
-};
-
-window.addNewPaymentMethod = function() {
-  const type = prompt('Enter payment type (UPI or Card):', 'UPI');
-  const detail = prompt('Enter UPI ID or Card Number:', 'vikram@okaxis');
-  const label = prompt('Enter Bank / Card Label:', 'Axis Bank UPI');
-
-  if (type && detail && label) {
-    state.currentUser.paymentMethods.push({
-      id: `pay_${Date.now()}`,
-      type: type,
-      detail: detail,
-      label: label
-    });
-    renderProfileView();
-    showToast('Payment method added successfully!', 'success');
-  }
 };
 
 window.confirmDeleteAccount = function() {
@@ -3183,6 +3350,6 @@ window.openStaticModal = function(type) {
   if (type === 'terms') {
     alert("VME TERMS OF SERVICE & RULES:\n1. Direct In-App Contact: All calls and chat communications are encrypted and managed natively in the VME app.\n2. Genuine Parts: All components swapped carry standard manufacturer warranty.\n3. Transparent Pricing: Standard diagnostic rates apply with no hidden charges.\n4. Emergency Priority: High-speed roadside SOS dispatches are expedited within 15-30 minutes.");
   } else if (type === 'privacy') {
-    alert("VME PRIVACY POLICY:\n1. Location Privacy: Exact GPS coordinates are shared exclusively with your assigned technician to navigate to your breakdown site.\n2. In-App Data: Phone numbers are masked through native VoIP calling.\n3. Banking Security: PCI-DSS compliant payment gateways for UPI, Cards & Net Banking.");
+    alert("VME PRIVACY POLICY:\n1. Location Privacy: Exact GPS coordinates are shared exclusively with your assigned technician to navigate to your breakdown site.\n2. In-App Data: Phone numbers are masked through native VoIP calling.\n3. Payment Data: VME does not process payments or collect card or bank credentials. Future payments must use a provider-hosted checkout.");
   }
 };

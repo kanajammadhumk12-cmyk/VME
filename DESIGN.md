@@ -18,9 +18,11 @@
 2. Select brand and model.
 3. Select service category.
 4. Select a service task or EV-specific issue.
-5. Enter location, description, EV registration number, and optional attachments.
+5. Enter location, description, EV registration number, and at least one required complaint photo. Mobile devices should open the rear camera for capture; customers may select up to five supported images. Show a preview and send the attachment metadata to the assigned mechanic or electrician.
 6. Select a payment method.
 7. Review and confirm the order.
+
+Payment methods are prototype-only. Show Indian UPI and bank net-banking options without implying a transaction occurred; the net-banking option may expand to show Razorpay's published bank list. Booking confirmation must state that no money was charged and identify the selected demo method. Do not link or save customer bank accounts; when live payments are available, send customers to provider-hosted bank authorization. Never ask users to enter card or bank credentials into VME.
 
 ## States
 - `guest`, `customer`, `mechanic`, and `electrician` authentication states.

@@ -31,6 +31,12 @@ Only the selected channel is verified. Submit `{ "email": "...", "verificationCh
 - Each result contains `id`, `name`, `role`, and `distanceKm`.
 - Email and phone values are intentionally omitted.
 
+## Payments
+There are no payment-processing or saved-payment-method API endpoints. Payment choices in the frontend are prototype-only and do not authorize or charge a payment method. VME must not receive or store card numbers, CVV, PINs, OTPs, or bank login credentials; a future integration must use a provider-hosted checkout.
+
+## Booking complaint photos
+The current demo booking has no photo-upload endpoint. The browser requires at least one image, accepts JPG, PNG, or WebP only, permits up to five images of at most 5 MB each, and keeps names and preview object URLs in transient booking state. Real dispatch requires a future authenticated upload endpoint and technician-access checks; raw photo bytes must not be sent as oversized JSON authentication requests.
+
 ## Error contract
 JSON errors use:
 

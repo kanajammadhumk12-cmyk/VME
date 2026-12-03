@@ -28,6 +28,7 @@ Browser
 
 ## State ownership
 - Browser state owns transient view selection, theme preference, and booking draft behavior.
+- Browser booking state owns transient complaint-photo metadata and previews; photo bytes are not uploaded or persisted in the current demo.
 - SQLite owns users, verification/reset codes, and server sessions.
 - SMTP owns delivery of verification and reset codes; VME does not store delivered emails.
 

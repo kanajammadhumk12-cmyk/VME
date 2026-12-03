@@ -412,15 +412,21 @@
               </div>
             </div>
 
-            <div class="form-group">
-              <label class="form-label" for="serviceProblemDescInput">Describe Problem / Specific Symptoms (Optional):</label>
-              <textarea class="form-textarea" id="serviceProblemDescInput" rows="3" placeholder="e.g. White smoke from radiator, unusual rattling sound at 40 km/h, brake lever feels spongy..."></textarea>
-            </div>
+            <div class="complaint-details-section">
+              <h4 class="complaint-details-heading">Complaint Details</h4>
+              <div class="complaint-details-grid">
+                <div class="form-group complaint-description-field">
+                  <label class="form-label" for="serviceProblemDescInput">Describe Problem / Specific Symptoms:</label>
+                  <textarea class="form-textarea" id="serviceProblemDescInput" rows="5" placeholder="e.g. White smoke from radiator, unusual rattling sound at 40 km/h, brake lever feels spongy..."></textarea>
+                </div>
 
-            <div class="form-group" id="serviceMediaGroup">
-              <label class="form-label" for="serviceMediaInput">Photo or video (optional):</label>
-              <input class="form-input" type="file" id="serviceMediaInput" accept="image/*,video/*" multiple>
-              <small style="color: var(--text-muted);">Attach relevant photos or videos to help describe the problem.</small>
+                <div class="form-group complaint-photo-field" id="serviceMediaGroup">
+                  <label class="form-label" for="serviceMediaInput">Complaint photo (required):</label>
+                  <input class="form-input" type="file" id="serviceMediaInput" accept="image/*" capture="environment" multiple required>
+                  <small style="color: var(--text-muted);">Take clear photos of the vehicle damage or complaint area. Up to 5 JPG, PNG, or WebP images, 5 MB each.</small>
+                  <div id="servicePhotoPreview" class="complaint-photo-preview" aria-live="polite"></div>
+                </div>
+              </div>
             </div>
 
             <div class="form-group">
@@ -693,14 +699,13 @@
             </div>
           </div>
 
-          <!-- 3. Banking Information & Saved Payment Methods -->
+          <!-- 3. Bank Payments -->
           <div class="settings-card">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-              <h3 class="settings-card-title" style="margin: 0;"><img class="vme-icon-image" src="https://cdn.jsdelivr.net/npm/lucide-static@0.468.0/icons/credit-card.svg" alt="" aria-hidden="true"> <span>Banking Information</span></h3>
-              <button class="btn-primary" style="padding: 6px 12px; font-size: 0.8rem;" onclick="addNewPaymentMethod()">
-                + Add Method
-              </button>
+              <h3 class="settings-card-title" style="margin: 0;"><img class="vme-icon-image" src="https://cdn.jsdelivr.net/npm/lucide-static@0.468.0/icons/landmark.svg" alt="" aria-hidden="true"> <span>Bank Payments</span></h3>
+              <span class="pay-desc">Not enabled</span>
             </div>
+            <p class="payment-demo-notice" role="note">VME does not link or save customer bank accounts. To pay by bank when live payments are available, select Indian Bank Net Banking at checkout and authenticate only on the payment provider or bank page. Bank payment is not enabled in this prototype; never enter bank passwords, PINs, or OTPs in VME.</p>
             <div id="profilePaymentMethodsList"></div>
           </div>
 

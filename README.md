@@ -17,7 +17,11 @@ VME includes a browser frontend and a Node.js backend with SQLite-backed user ac
 
 ## EV service reporting
 
-When a customer selects an EV bike, scooter, or car in the booking wizard, VME shows the vehicle-specific mechanical and electrical issue list with typical complaint descriptions. The wizard also provides suggested service categories, professional type, safety guidance, and EV report fields including registration number and optional photo/video selection. This reference dataset is maintained in `frontend/js/ev-data.js`.
+When a customer selects an EV bike, scooter, or car in the booking wizard, VME shows the vehicle-specific mechanical and electrical issue list with typical complaint descriptions. The wizard also provides suggested service categories, professional type, safety guidance, and EV report fields including registration number.
+
+## Complaint photos
+
+Every vehicle booking requires at least one clear complaint photo. Mobile browsers can open the rear camera directly; customers may instead choose up to five JPG, PNG, or WebP images, each no larger than 5 MB. VME previews the selected images and includes their names and attachment count in the demo active booking shared with the selected mechanic or electrician. Photo upload, server storage, and technician authorization are not implemented in this demo; browser-local previews are cleared when the page is refreshed.
 
 ## Configure email
 

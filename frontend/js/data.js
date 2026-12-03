@@ -392,7 +392,7 @@ const VME_DATA = {
     },
     {
       q: 'What payment modes are accepted on VME?',
-      a: 'You can pay using UPI (Google Pay, PhonePe, Paytm, BHIM), Debit Cards, Credit Cards, Net Banking, or Cash on Request (pay directly after the service is completed to your satisfaction).'
+      a: 'VME currently shows prototype choices for UPI, cards, Indian bank net banking, and cash on request, but does not process payments or link bank accounts. When live payments are available, bank authentication must happen on the payment provider or bank page. Never enter bank passwords, PINs, or OTPs in VME.'
     },
     {
       q: 'Are parts replaced covered under warranty?',

@@ -45,6 +45,12 @@ Stores a hash, delivery channel, expiry, attempt count, and send time for each p
 ### auth_sessions
 Stores a SHA-256 session-token hash, user reference, and expiry.
 
+## Payments
+VME does not process payments or persist payment methods. Do not add a database for raw credit/debit card numbers, CVV, PINs, OTPs, or bank credentials. A future payment integration must use an approved provider-hosted checkout and store only the minimum non-sensitive provider references and transaction metadata needed by the application.
+
+## Complaint photos
+The current release keeps complaint photos as browser-local booking metadata only. It stores no file bytes or persistent photo records in SQLite. A production booking integration must use authenticated upload storage, validate MIME type and size server-side, limit access to the customer and assigned technician, and define retention/deletion rules.
+
 ## Constraints and indexes
 - Foreign keys are enabled.
 - Sessions and verification/reset rows use cascading deletion with their user.
