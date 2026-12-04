@@ -506,6 +506,33 @@ function createAuthService({
   `);
 
   migrateAuthDatabase(database);
+  database.exec(`
+    CREATE VIEW IF NOT EXISTS customers AS
+      SELECT id, registration_id, full_name, username, email, phone, role,
+        latitude, longitude, email_verified, phone_verified, registration_verified, created_at
+      FROM users
+      WHERE role = 'customer';
+
+    CREATE VIEW IF NOT EXISTS mechanics AS
+      SELECT users.id, users.registration_id, users.full_name, users.username, users.email, users.phone,
+        users.role, users.latitude, users.longitude, users.email_verified, users.phone_verified,
+        users.registration_verified, technician_profiles.workshop_name, technician_profiles.experience_years,
+        technician_profiles.city, technician_profiles.service_area_limit, technician_profiles.specializations,
+        users.created_at
+      FROM users
+      LEFT JOIN technician_profiles ON technician_profiles.user_id = users.id
+      WHERE users.role = 'mechanic';
+
+    CREATE VIEW IF NOT EXISTS electricians AS
+      SELECT users.id, users.registration_id, users.full_name, users.username, users.email, users.phone,
+        users.role, users.latitude, users.longitude, users.email_verified, users.phone_verified,
+        users.registration_verified, technician_profiles.workshop_name, technician_profiles.experience_years,
+        technician_profiles.city, technician_profiles.service_area_limit, technician_profiles.specializations,
+        users.created_at
+      FROM users
+      LEFT JOIN technician_profiles ON technician_profiles.user_id = users.id
+      WHERE users.role = 'electrician';
+  `);
 
   function execute(sql, parameters = []) {
     return database.prepare(sql).run(...parameters);
@@ -1156,6 +1183,38 @@ function createAuthService({
     sendJson(res, 200, { message: 'Password updated. Sign in using your new password.' });
   }
 
+  async function changePassword(req, res) {
+    rateLimit(req, 'password-change', 5, 15 * 60 * 1000);
+    const user = await getSessionUser(req);
+    if (!user) throw new AuthError(401, 'Sign in to change your password.');
+
+    const body = await readJson(req);
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+    if (!currentPassword || currentPassword.length > 128) {
+      throw new AuthError(400, 'Enter your current password.');
+    }
+    if (newPassword.length < 12 || newPassword.length > 128) {
+      throw new AuthError(400, 'New password must be between 12 and 128 characters.');
+    }
+    if (!await verifyPassword(currentPassword, user, dummyBcryptHash)) {
+      throw new AuthError(401, 'Your current password is incorrect.');
+    }
+
+    const { hash, salt, algorithm } = await hashPassword(newPassword);
+    const sessionToken = getCookie(req, SESSION_COOKIE);
+    const sessionTokenHash = createHash('sha256').update(sessionToken).digest('hex');
+    transaction(() => {
+      execute(`
+        UPDATE users SET password_hash = ?, password_salt = ?, password_algorithm = ? WHERE id = ?
+      `, [hash, salt, algorithm, user.id]);
+      execute('DELETE FROM auth_sessions WHERE user_id = ? AND token_hash != ?', [user.id, sessionTokenHash]);
+      execute('DELETE FROM password_reset_codes WHERE user_id = ?', [user.id]);
+    });
+
+    sendJson(res, 200, { message: 'Password changed successfully.' });
+  }
+
   async function getSecurityStatus(req, res) {
     const user = await getSessionUser(req);
     if (!user) throw new AuthError(401, 'You are not signed in.');
@@ -1323,10 +1382,6 @@ function createAuthService({
   }
 
   async function listNearbyTechnicians(req, res, requestUrl) {
-    const viewer = await getSessionUser(req);
-    if (!viewer) throw new AuthError(401, 'You are not signed in.');
-    if (viewer.role !== 'customer') throw new AuthError(403, 'Only customer accounts can browse technicians.');
-
     const role = requestUrl.searchParams.get('role');
     const latitude = parseCoordinate(requestUrl.searchParams.get('lat'));
     const longitude = parseCoordinate(requestUrl.searchParams.get('lng'));
@@ -1337,7 +1392,8 @@ function createAuthService({
     const toRadians = degrees => degrees * Math.PI / 180;
     const nearby = database.prepare(`
       SELECT users.id, users.full_name, users.role, users.latitude, users.longitude,
-        technician_profiles.workshop_name, technician_profiles.experience_years
+        technician_profiles.workshop_name, technician_profiles.experience_years,
+        technician_profiles.city, technician_profiles.service_area_limit, technician_profiles.specializations
       FROM users
       LEFT JOIN technician_profiles ON technician_profiles.user_id = users.id
       WHERE users.role = ? AND users.registration_verified = 1
@@ -1356,6 +1412,9 @@ function createAuthService({
         role: technician.role,
         workshopName: technician.workshop_name || '',
         experienceYears: technician.experience_years || 0,
+        city: technician.city || '',
+        serviceAreaLimit: technician.service_area_limit || '',
+        specializations: technician.specializations || '',
         distanceKm: Math.round(distance * 10) / 10
       };
     }).filter(technician => technician.distanceKm <= 25)
@@ -1467,7 +1526,8 @@ function createAuthService({
     const body = normalizeBooking(await readJson(req));
     const technician = await first(`
       SELECT users.id, users.full_name, users.role, users.latitude, users.longitude,
-        technician_profiles.workshop_name, technician_profiles.experience_years
+        technician_profiles.workshop_name, technician_profiles.experience_years,
+        technician_profiles.city, technician_profiles.service_area_limit, technician_profiles.specializations
       FROM users
       LEFT JOIN technician_profiles ON technician_profiles.user_id = users.id
       WHERE users.id = ? AND users.role = ? AND users.registration_verified = 1
@@ -1518,6 +1578,9 @@ function createAuthService({
           role: technician.role,
           workshopName: technician.workshop_name || '',
           experienceYears: technician.experience_years || 0,
+          city: technician.city || '',
+          serviceAreaLimit: technician.service_area_limit || '',
+          specializations: technician.specializations || '',
           distanceKm: Math.round(distanceKm * 10) / 10
         }
       }
@@ -1617,6 +1680,7 @@ function createAuthService({
       '/api/auth/logout',
       '/api/auth/password-reset/request',
       '/api/auth/password-reset/complete',
+      '/api/auth/password/change',
       '/api/auth/contact/change',
       '/api/auth/contact/verify',
       '/api/auth/contact/cancel',
@@ -1650,6 +1714,7 @@ function createAuthService({
       '/api/auth/logout': logout,
       '/api/auth/password-reset/request': requestPasswordReset,
       '/api/auth/password-reset/complete': completePasswordReset,
+      '/api/auth/password/change': changePassword,
       '/api/auth/contact/change': changeContact,
       '/api/auth/contact/verify': verifyContactChange,
       '/api/auth/contact/cancel': cancelContactChange,

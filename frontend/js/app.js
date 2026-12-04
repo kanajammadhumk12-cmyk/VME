@@ -90,6 +90,7 @@ const state = {
   activeOrder: {
     id: 'VME-SOS-9042',
     date: 'Today, Just Now',
+    isDemo: true,
     status: 'en_route', // 'submitted', 'assigned', 'en_route', 'arrived', 'completed'
     vehicle: 'Tata Motors Nexon EV (KA 03 MK 7721)',
     category: 'Emergency Service',
@@ -185,6 +186,7 @@ const state = {
 
 let activeVerificationState = null;
 let verificationCountdownTimer = null;
+let authModalInteracted = false;
 
 // ==========================================================================
 // INITIALIZATION
@@ -205,6 +207,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initSettingsView();
   initAuthModals();
   renderProfileView();
+  renderPaymentMethodsPreview();
   updateUIForRole();
   renderActiveOrderBanner();
   void initializeAuthentication();
@@ -558,6 +561,7 @@ function renderActiveOrderBanner() {
             <div style="font-size: 0.8rem; color: var(--text-secondary);">
               Sent to <strong>${escapeHTML(state.activeOrder.technician.name)}</strong> (${escapeHTML(state.activeOrder.technician.role)})${state.activeOrder.status === 'submitted' ? ' · awaiting technician review' : ` • ETA: ${state.activeOrder.technician.etaMins} mins`}
             </div>
+            ${state.activeOrder.isDemo ? '<div class="pay-desc">Demo tracking preview · no live dispatch</div>' : ''}
           </div>
         </div>
         <div style="display: flex; gap: 8px;">
@@ -612,6 +616,13 @@ function initBookingWizard() {
   if (mediaInput) {
     mediaInput.addEventListener('change', handleComplaintPhotoSelection);
   }
+
+  const registrationInput = document.getElementById('serviceRegistrationInput');
+  if (registrationInput) {
+    registrationInput.addEventListener('input', () => {
+      state.bookingDraft.registrationNumber = registrationInput.value.trim();
+    });
+  }
 }
 
 function handleWizardNext() {
@@ -623,9 +634,11 @@ function handleWizardNext() {
   };
   const requirement = requirements[state.bookingStep];
   if (requirement && !hasBookingSelection(...requirement)) return;
+  if (state.bookingStep === 2 && state.bookingDraft.vehicleType.startsWith('ev_') &&
+      !hasBookingSelection(state.bookingDraft.registrationNumber, 'Please enter the EV registration number.')) return;
 
-  if (state.bookingStep === 5 && !prepareBookingPaymentStep()) return;
   if (state.bookingStep === 6) {
+    if (!prepareBookingPaymentStep()) return;
     completeBookingSubmission();
     return;
   }
@@ -779,7 +792,7 @@ function updateWizardFooter() {
   if (prevBtn) prevBtn.style.display = state.bookingStep === 1 ? 'none' : 'inline-flex';
   if (nextBtn) {
     nextBtn.innerHTML = state.bookingStep === 6
-      ? `<span>Confirm & Submit Request</span> ${renderIconImage('sparkles')}`
+      ? `<span>Submit Booking & View Tracking</span> ${renderIconImage('sparkles')}`
       : '<span>Next Step</span> <span>→</span>';
   }
 }
@@ -812,6 +825,7 @@ function renderStep1VehicleTypes() {
       </div>
     `;
   }).join('');
+
 }
 
 function getVehicleCatalog(typeId) {
@@ -883,6 +897,15 @@ function renderStep2BrandsAndModels() {
       </section>
     `).join('');
   }
+
+  const registrationInput = document.getElementById('serviceRegistrationInput');
+  const registrationRequirement = document.getElementById('serviceRegistrationRequirement');
+  const isEV = state.bookingDraft.vehicleType.startsWith('ev_');
+  if (registrationInput) {
+    registrationInput.value = state.bookingDraft.registrationNumber;
+    registrationInput.required = isEV;
+  }
+  if (registrationRequirement) registrationRequirement.textContent = isEV ? '(required)' : '(optional)';
 }
 
 window.selectModel = function(model, brand) {
@@ -1197,7 +1220,6 @@ function renderStep5ReportAndLocation() {
   const locationInput = document.getElementById('serviceLocationInput');
   const descInput = document.getElementById('serviceProblemDescInput');
   const registrationInput = document.getElementById('serviceRegistrationInput');
-  const registrationGroup = document.getElementById('registrationNumberGroup');
   const mediaGroup = document.getElementById('serviceMediaGroup');
   const techMechanicCard = document.getElementById('techTypeMechanic');
   const techElectricianCard = document.getElementById('techTypeElectrician');
@@ -1206,7 +1228,6 @@ function renderStep5ReportAndLocation() {
   if (locationInput) locationInput.value = state.bookingDraft.location;
   if (descInput) descInput.value = state.bookingDraft.problemDescription;
   if (registrationInput) registrationInput.value = state.bookingDraft.registrationNumber;
-  if (registrationGroup) registrationGroup.hidden = !isEV;
   if (mediaGroup) mediaGroup.hidden = false;
   renderComplaintPhotoPreview();
 
@@ -1301,10 +1322,6 @@ function renderNearbyTechnicians() {
     return;
   }
   if (state.nearbyTechniciansStatus === 'error') {
-    if (!state.isLoggedIn) {
-      container.innerHTML = '<p class="nearby-technicians-message">Sign in as a customer to find and select a registered technician. <button type="button" class="btn-secondary" onclick="openAuthModal(\'login\')">Sign in</button></p>';
-      return;
-    }
     container.innerHTML = `<p class="nearby-technicians-message">${escapeHTML(state.nearbyTechniciansError || 'Unable to load nearby technicians.')}</p>`;
     return;
   }
@@ -1319,7 +1336,9 @@ function renderNearbyTechnicians() {
       <div class="nearby-technician-row ${technician.id === state.selectedTechnicianId ? 'selected' : ''}">
         <div class="nearby-technician-details">
           <strong>${escapeHTML(technician.name)}</strong>
-          <span>${escapeHTML(technician.workshopName || 'Registered VME technician')} · ${technician.distanceKm.toFixed(1)} km away</span>
+          <span>${escapeHTML(technician.workshopName || 'Registered VME technician')} · ${technician.experienceYears} years experience · ${technician.distanceKm.toFixed(1)} km away</span>
+          <span>${escapeHTML(technician.city || 'Location not listed')}${technician.serviceAreaLimit ? ` · Service area: ${escapeHTML(technician.serviceAreaLimit)}` : ''}</span>
+          <span>Specialties: ${escapeHTML(technician.specializations || 'Not listed')}</span>
         </div>
         <button type="button" class="${technician.id === state.selectedTechnicianId ? 'btn-primary' : 'btn-secondary'}"
           aria-pressed="${technician.id === state.selectedTechnicianId}"
@@ -1462,18 +1481,39 @@ const RAZORPAY_NETBANKING_BANKS = [
   ['YESB', 'Yes Bank']
 ];
 
-function renderStep6PaymentMethods() {
-  const methods = [
-    { id: 'upi_gpay', icon: 'smartphone', title: 'Google Pay (UPI)', desc: 'Prototype option; payment processing is not enabled' },
-    { id: 'upi_phonepe', icon: 'wallet-cards', title: 'PhonePe (UPI)', desc: 'Prototype option; payment processing is not enabled' },
-    { id: 'upi_paytm', icon: 'wallet-cards', title: 'Paytm UPI / Wallet', desc: 'Prototype option; payment processing is not enabled' },
-    { id: 'upi_bhim', icon: 'landmark', title: 'BHIM UPI', desc: 'Prototype option; payment processing is not enabled' },
-    { id: 'card_debit', icon: 'credit-card', title: 'Debit Card', desc: 'Would be handled by a payment provider; not enabled' },
-    { id: 'card_credit', icon: 'credit-card', title: 'Credit Card', desc: 'Would be handled by a payment provider; not enabled' },
-    { id: 'netbanking', icon: 'landmark', title: 'Indian Bank Net Banking', desc: `${RAZORPAY_NETBANKING_BANKS.length} banks on Razorpay's published list; demo only` },
-    { id: 'cash_on_request', icon: 'banknote', title: 'Cash on Request (Pay After)', desc: 'Prototype option; payment processing is not enabled' }
-  ];
+const PAYMENT_METHODS = [
+  { id: 'upi_gpay', icon: 'smartphone', title: 'Google Pay (UPI)', desc: 'Prototype option; payment processing is not enabled' },
+  { id: 'upi_phonepe', icon: 'wallet-cards', title: 'PhonePe (UPI)', desc: 'Prototype option; payment processing is not enabled' },
+  { id: 'upi_paytm', icon: 'wallet-cards', title: 'Paytm UPI / Wallet', desc: 'Prototype option; payment processing is not enabled' },
+  { id: 'upi_bhim', icon: 'landmark', title: 'BHIM UPI', desc: 'Prototype option; payment processing is not enabled' },
+  { id: 'card_debit', icon: 'credit-card', title: 'Debit Card', desc: 'Would be handled by a payment provider; not enabled' },
+  { id: 'card_credit', icon: 'credit-card', title: 'Credit Card', desc: 'Would be handled by a payment provider; not enabled' },
+  { id: 'netbanking', icon: 'landmark', title: 'Indian Bank Net Banking', desc: `${RAZORPAY_NETBANKING_BANKS.length} banks on Razorpay's published list; demo only` },
+  { id: 'cash_on_request', icon: 'banknote', title: 'Cash on Request (Pay After)', desc: 'Prototype option; payment processing is not enabled' }
+];
 
+function renderPaymentMethodsPreview() {
+  const preview = document.getElementById('paymentMethodsPreview');
+  if (!preview) return;
+
+  preview.innerHTML = PAYMENT_METHODS.map(method => `
+    <div class="payment-preview-method">
+      ${renderIconImage(method.icon)}
+      <span>${method.title}</span>
+    </div>
+  `).join('');
+}
+
+window.viewCustomerPaymentMethods = function() {
+  navigateTo('home');
+  const paymentMethodsCard = document.getElementById('customerPaymentMethodsCard');
+  if (!paymentMethodsCard) return;
+
+  paymentMethodsCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  paymentMethodsCard.focus({ preventScroll: true });
+};
+
+function renderStep6PaymentMethods() {
   const grid = document.getElementById('paymentMethodsGrid');
   if (!grid) return;
 
@@ -1488,7 +1528,7 @@ function renderStep6PaymentMethods() {
       Payment choices are for demonstration only. VME does not process payments here.
       Never enter card numbers, CVV, PINs, OTPs, or bank login details in VME.
     </p>
-    ${methods.map(m => {
+    ${PAYMENT_METHODS.map(m => {
     const isSelected = state.bookingDraft.paymentMethod === m.id;
     return `
       <div class="payment-method-card ${isSelected ? 'selected' : ''}" onclick="selectPaymentMethod('${m.id}')">
@@ -1512,6 +1552,62 @@ function renderStep6PaymentMethods() {
       </div>
     `;
   }).join('')}
+  `;
+
+  const trackingPreview = document.getElementById('bookingTrackingPreview');
+  if (trackingPreview) {
+    trackingPreview.innerHTML = renderBookingTrackingTimeline({
+      status: 'submitted',
+      isDemo: true
+    });
+  }
+}
+
+function renderBookingTrackingTimeline(order) {
+  const stages = [
+    { status: 'submitted', label: 'Request submitted', description: 'Your booking request is recorded.' },
+    { status: 'assigned', label: 'Technician assigned', description: 'Waiting for the technician to accept the request.' },
+    { status: 'en_route', label: 'Technician en route', description: 'Live GPS location is not available in this prototype.' },
+    { status: 'arrived', label: 'Technician arrived', description: 'Arrival and inspection status will appear here.' },
+    { status: 'completed', label: 'Service completed', description: 'Completion status will appear here.' }
+  ];
+  const stageIndexByStatus = {
+    submitted: 0,
+    assigned: 1,
+    accepted: 1,
+    en_route: 2,
+    arrived: 3,
+    completed: 4
+  };
+  const activeStage = stageIndexByStatus[order.status] ?? 0;
+  const statusLabel = order.isDemo
+    ? 'Demo preview'
+    : activeStage === 0 ? 'Awaiting technician review' : stages[activeStage].label;
+  const notice = order.isDemo
+    ? 'Sample stages only. This is not a live booking or GPS feed.'
+    : 'Live technician GPS tracking is not available in this prototype.';
+
+  return `
+    <div class="status-tracker-card" role="status" aria-live="polite">
+      <div style="font-weight: 700; font-size: 1rem; margin-bottom: 1rem; display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap;">
+        <span>Service tracking</span>
+        <span style="font-size: 0.75rem; color: var(--amber); font-weight: 700;">${statusLabel}</span>
+      </div>
+      <p class="payment-demo-notice">${notice}</p>
+      <div class="tracker-timeline">
+        ${stages.map((stage, index) => {
+    const className = order.status === 'completed' || index < activeStage
+      ? 'completed'
+      : index === activeStage ? 'active' : '';
+    return `
+          <div class="timeline-step ${className}">
+            <div class="timeline-label">${index + 1}. ${stage.label}</div>
+            <div class="timeline-desc">${stage.description}</div>
+          </div>
+        `;
+  }).join('')}
+      </div>
+    </div>
   `;
 }
 
@@ -1575,6 +1671,9 @@ async function completeBookingSubmission() {
       role: technician.role,
       workshop: technician.workshopName || 'Registered VME technician',
       experience: technician.experienceYears,
+      city: technician.city || '',
+      serviceAreaLimit: technician.serviceAreaLimit || '',
+      specializations: technician.specializations || '',
       distanceKm: technician.distanceKm,
       avatar: '',
       etaMins: null
@@ -1584,6 +1683,7 @@ async function completeBookingSubmission() {
       id: booking.id,
       date: new Date(booking.createdAt).toLocaleString(),
       status: booking.status,
+      serviceCompleted: false,
       requestStatus: 'Submitted',
       vehicle: `${state.bookingDraft.brand} ${state.bookingDraft.model}${state.bookingDraft.registrationNumber ? ` (${state.bookingDraft.registrationNumber})` : ''}`,
       category: VME_DATA.categories.find(category => category.id === state.bookingDraft.category)?.name || 'Service',
@@ -1607,7 +1707,11 @@ async function completeBookingSubmission() {
     state.bookingStep = 7;
     renderWizardStep();
     renderActiveOrderBanner();
-    showToast('Booking saved and delivered to your selected technician.', 'success');
+    document.querySelector('#wizardStep7 .status-tracker-card')?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'center'
+    });
+    showToast('Booking submitted. Tracking status is shown below. Demo payment was not processed.', 'success');
   } catch (error) {
     showToast(error.message, 'error');
   } finally {
@@ -1621,13 +1725,18 @@ function renderStep7Congratulations() {
   if (!container || !state.activeOrder) return;
 
   const tech = state.activeOrder.technician;
+  const serviceCompleted = state.activeOrder.serviceCompleted === true;
+  const congratsTitle = serviceCompleted ? 'Congratulations - Service Completed!' : 'Congratulations & Thank You!';
+  const congratsMessage = serviceCompleted
+    ? 'Your vehicle service has been completed successfully. Thank you for trusting VME.'
+    : 'Your request is submitted. Tracking status appears below and in Orders; live GPS tracking is not available in this prototype.';
 
   container.innerHTML = `
     <div class="congrats-card">
       <div class="congrats-icon-ring">${renderIconImage('sparkles')}</div>
-      <h2 class="congrats-title">Congratulations & Thank You!</h2>
+      <h2 class="congrats-title">${congratsTitle}</h2>
       <p style="color: var(--text-secondary); max-width: 500px; margin: 0 auto 1.5rem auto;">
-        Your request is saved and delivered to the selected registered technician. The technician will review the details and contact you.
+        ${congratsMessage}
       </p>
 
       <div class="congrats-order-badge">
@@ -1641,6 +1750,7 @@ function renderStep7Congratulations() {
         <strong>Demo payment: Not processed — no money was charged.</strong><br>
         Selected method: ${escapeHTML(state.activeOrder.paymentMethod)}. No card or bank details were collected.
       </p>
+      ${renderBookingTrackingTimeline(state.activeOrder)}
       <div class="settings-card complaint-photo-summary" style="max-width: 520px; margin: 1rem auto; text-align: left;">
         <strong>Complaint photos sent to ${escapeHTML(tech.role)}:</strong>
         <div>${state.activeOrder.attachments.map(name => escapeHTML(name)).join('<br>') || 'No photo attached'}</div>
@@ -1656,6 +1766,8 @@ function renderStep7Congratulations() {
           <div style="flex: 1;">
             <div style="font-weight: 700; font-size: 1.15rem; color: var(--text-main);">${tech.name}</div>
             <div style="font-size: 0.82rem; color: var(--text-secondary);">${escapeHTML(tech.workshop || 'Registered VME technician')} · ${tech.experience} years experience</div>
+            <div class="technician-profile-meta">${escapeHTML(tech.city || 'Location not listed')}${tech.serviceAreaLimit ? ` · Service area: ${escapeHTML(tech.serviceAreaLimit)}` : ''}</div>
+            <div class="technician-profile-meta">Specialties: ${escapeHTML(tech.specializations || 'Not listed')}</div>
           </div>
           <div style="text-align: right;">
             <div style="font-size: 1rem; font-weight: 800; color: var(--primary-light);">Request sent</div>
@@ -1674,40 +1786,6 @@ function renderStep7Congratulations() {
         </div>`}
       </div>
 
-      <!-- Live Order Status Tracker -->
-      <div class="status-tracker-card" style="text-align: left; max-width: 520px; margin: 1.5rem auto;">
-        <div style="font-weight: 700; font-size: 1rem; margin-bottom: 1rem; display: flex; align-items: center; justify-content: space-between;">
-          <span>Service Request Status</span>
-          <span style="font-size: 0.75rem; color: var(--amber); font-weight: 700;">${state.activeOrder.status === 'submitted' ? 'Awaiting technician review' : 'Active Tracking'}</span>
-        </div>
-        ${state.activeOrder.status === 'submitted' ? `
-          <p>Your booking and vehicle details are stored and available in the assigned technician's dashboard. Live location tracking starts only after the technician accepts.</p>
-        ` : `
-        <div class="tracker-timeline">
-          <div class="timeline-step completed">
-            <div class="timeline-label">1. Request Submitted</div>
-            <div class="timeline-desc">Problem diagnostics and location registered</div>
-          </div>
-          <div class="timeline-step completed">
-            <div class="timeline-label">2. Specialist Assigned</div>
-            <div class="timeline-desc">${tech.name} accepted your job</div>
-          </div>
-          <div class="timeline-step active">
-            <div class="timeline-label">3. En Route (${tech.etaMins} mins ETA)</div>
-            <div class="timeline-desc">Technician is moving towards your GPS coordinates</div>
-          </div>
-          <div class="timeline-step">
-            <div class="timeline-label">4. Arrived & Inspecting</div>
-            <div class="timeline-desc">On-site vehicle physical inspection</div>
-          </div>
-          <div class="timeline-step">
-            <div class="timeline-label">5. Service Completed & Thanks</div>
-            <div class="timeline-desc">Digital warranty receipt generated</div>
-          </div>
-        </div>
-        `}
-      </div>
-
       <div style="display: flex; justify-content: center; gap: 1rem; margin-top: 2rem;">
         <button class="btn-primary" onclick="navigateTo('orders')">
           ${renderIconImage('clipboard')} View Booking Details
@@ -1724,7 +1802,7 @@ window.startNewBooking = function() {
   state.bookingStep = 1;
   state.bookingDraft.laborCharge = null;
   state.bookingDraft.laborPeriod = null;
-  renderWizardStep();
+  navigateTo('service');
 };
 
 // ==========================================================================
@@ -2080,10 +2158,14 @@ function renderOrdersList(filter = 'active') {
           <p><strong>Booking:</strong> ${escapeHTML(order.id)}</p>
           <p><strong>Vehicle:</strong> ${escapeHTML(order.vehicle)}</p>
           <p><strong>Assigned ${escapeHTML(tech.role)}:</strong> ${escapeHTML(tech.name)} · ${escapeHTML(tech.workshop || 'Registered VME technician')}</p>
+          <p><strong>Experience:</strong> ${tech.experience} years</p>
+          <p><strong>City / service area:</strong> ${escapeHTML(tech.city || 'Not listed')}${tech.serviceAreaLimit ? ` · ${escapeHTML(tech.serviceAreaLimit)}` : ''}</p>
+          <p><strong>Specialties:</strong> ${escapeHTML(tech.specializations || 'Not listed')}</p>
           <p><strong>Service location:</strong> ${escapeHTML(order.location)}</p>
           <p><strong>Issue details:</strong> ${escapeHTML(order.problemDescription || 'No additional notes')}</p>
           <p><strong>Complaint photos:</strong> ${order.attachments.map(name => escapeHTML(name)).join(', ')}</p>
           <p>Request is stored and visible only to you and the assigned technician. Live tracking is not available until the technician accepts.</p>
+          ${renderBookingTrackingTimeline(order)}
         </article>
       `;
       return;
@@ -2107,20 +2189,22 @@ function renderOrdersList(filter = 'active') {
         </div>
 
         <!-- In-App Interactive Radar Map -->
+        ${order.isDemo ? '<p class="payment-demo-notice" role="note">This is a sample booking. The map, ETA, and distance are not live technician data.</p>' : ''}
         <div class="live-map-card">
           <div class="map-overlay-eta">
             <div>
-              <div style="font-size: 0.7rem; color: var(--text-secondary); text-transform: uppercase;">Estimated Arrival</div>
+              <div style="font-size: 0.7rem; color: var(--text-secondary); text-transform: uppercase;">Sample Arrival</div>
               <div class="map-eta-time">${tech.etaMins} Mins</div>
             </div>
             <div style="width: 1px; height: 30px; background: var(--border-color);"></div>
             <div>
-              <div style="font-size: 0.7rem; color: var(--text-secondary); text-transform: uppercase;">Live Distance</div>
+              <div style="font-size: 0.7rem; color: var(--text-secondary); text-transform: uppercase;">Sample Distance</div>
               <div style="font-weight: 700; color: #fff;">${tech.distanceKm} km</div>
             </div>
           </div>
           <canvas id="liveRadarCanvas" width="800" height="380" class="map-viewport"></canvas>
         </div>
+        ${renderBookingTrackingTimeline(order)}
 
         <!-- Assigned Technician Quick Bar with Direct Calling & Chat -->
         <div class="assigned-tech-card" style="margin-top: 1.5rem; max-width: 100%;">
@@ -2147,7 +2231,7 @@ function renderOrdersList(filter = 'active') {
             Cancel Request
           </button>
           <button class="btn-secondary" onclick="simulateTechnicianArrived()">
-            Simulate Arrival & Complete
+            Complete Service
           </button>
         </div>
       </div>
@@ -2190,6 +2274,7 @@ window.cancelActiveOrder = function() {
 window.simulateTechnicianArrived = function() {
   if (state.activeOrder) {
     state.activeOrder.status = 'completed';
+    state.activeOrder.serviceCompleted = true;
     // Move to past orders
     state.pastOrders.unshift({
       id: state.activeOrder.id,
@@ -2208,9 +2293,11 @@ window.simulateTechnicianArrived = function() {
       invoiceId: `INV-${Date.now().toString().slice(-6)}`
     });
 
-    state.activeOrder = null;
+    state.bookingStep = 7;
     renderOrdersList('past');
     renderActiveOrderBanner();
+    navigateTo('service');
+    renderWizardStep();
     showToast('Service successfully completed! Thank you for trusting VME.', 'success');
   }
 };
@@ -2895,14 +2982,47 @@ window.testCameraAndMic = function() {
 };
 
 window.openChangePasswordModal = function() {
-  const currentPass = prompt('Enter your current password:');
-  if (currentPass) {
-    const newPass = prompt('Enter new password (min 8 chars):');
-    const confirmPass = prompt('Confirm new password:');
-    if (newPass && newPass === confirmPass) {
-      showToast('Password changed successfully!', 'success');
-    } else {
-      showToast('Passwords do not match. Change failed.', 'error');
+  if (!state.isLoggedIn) {
+    openAuthModal('login');
+    return;
+  }
+  const modal = document.getElementById('changePasswordModal');
+  const form = document.getElementById('changePasswordForm');
+  form?.reset();
+  if (modal && !modal.open) modal.showModal();
+  modal?.classList.add('active');
+};
+
+window.closeChangePasswordModal = function() {
+  const modal = document.getElementById('changePasswordModal');
+  if (modal?.open) modal.close();
+};
+
+window.handleChangePassword = async function(event) {
+  event.preventDefault();
+  const currentPassword = document.getElementById('currentPasswordInput').value;
+  const newPassword = document.getElementById('newPasswordInput').value;
+  const confirmPassword = document.getElementById('confirmNewPasswordInput').value;
+  if (newPassword !== confirmPassword) {
+    showToast('New passwords do not match.', 'error');
+    return;
+  }
+
+  const button = document.querySelector('#changePasswordForm button[type="submit"]');
+  if (button) {
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+  }
+  try {
+    const result = await authApiRequest('/api/auth/password/change', { currentPassword, newPassword });
+    closeChangePasswordModal();
+    showToast(result.message, 'success');
+  } catch (error) {
+    showToast(error.message, 'error');
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
     }
   }
 };
@@ -2985,13 +3105,22 @@ function initAuthModals() {
   const authModal = document.getElementById('authModal');
   const authCloseBtn = document.getElementById('authCloseBtn');
 
+  authModal?.addEventListener('click', () => { authModalInteracted = true; });
+  authModal?.addEventListener('keydown', () => { authModalInteracted = true; });
+  authModal?.addEventListener('input', () => { authModalInteracted = true; });
   authModal?.addEventListener('close', () => authModal.classList.remove('active'));
+  document.getElementById('changePasswordModal')?.addEventListener('close', event => {
+    event.currentTarget.classList.remove('active');
+  });
   authModal?.addEventListener('cancel', event => {
     if (!state.isLoggedIn) event.preventDefault();
   });
 
   if (authCloseBtn) {
-    authCloseBtn.addEventListener('click', closeAuthModal);
+    authCloseBtn.addEventListener('click', () => {
+      closeAuthModal();
+      navigateTo('home');
+    });
   }
 
   // Password Eye Symbol Show/Hide Toggles
@@ -3051,7 +3180,6 @@ window.openAuthModal = openAuthModal;
 
 function closeAuthModal() {
   const modal = document.getElementById('authModal');
-  if (!state.isLoggedIn) return;
   if (modal?.open) modal.close();
 }
 
@@ -3228,11 +3356,13 @@ function applyAuthenticatedUser(user) {
 }
 
 async function initializeAuthentication() {
+  openAuthModal('login');
+
   try {
     const { user } = await authApiRequest('/api/auth/session');
     if (user) {
       applyAuthenticatedUser(user);
-      closeAuthModal();
+      if (!authModalInteracted) closeAuthModal();
       return;
     }
 
@@ -3509,7 +3639,7 @@ window.handleLoginSubmit = async function(e) {
     const result = await authApiRequest('/api/auth/login', { emailOrPhone, password, role, rememberMe });
     applyAuthenticatedUser(result.user);
     closeAuthModal();
-    showToast(`Welcome back, ${result.user.name}.`, 'success');
+    showToast(`Login completed successfully! Welcome back, ${result.user.name}.`, 'success');
   } catch (error) {
     showToast(error.message, 'error');
   } finally {
@@ -3624,7 +3754,8 @@ window.handleRegisterSubmit = async function(e) {
     });
     applyAuthenticatedUser(result.user);
     closeAuthModal();
-    showToast(`Welcome to VME, ${result.user.name}.`, 'success');
+    const roleLabel = role === 'mechanic' ? 'Mechanic' : role === 'electrician' ? 'Electrician' : 'Customer';
+    showToast(`${roleLabel} account created successfully! Welcome to VME, ${result.user.name}.`, 'success');
   } catch (error) {
     showToast(error.message, 'error');
   } finally {

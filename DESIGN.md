@@ -15,14 +15,18 @@
 
 ## Booking flow
 1. Select vehicle type.
-2. Select brand and model.
+2. Select brand and model, then enter the vehicle registration number. The number is required for electric vehicles and optional for other vehicles.
 3. Select service category.
 4. Select a service task or EV-specific issue.
-5. Enter location, description, EV registration number, and at least one required complaint photo. Mobile devices should open the rear camera for capture; customers may select up to five supported images. Show a preview and send the attachment metadata to the assigned mechanic or electrician.
+5. Enter the service location and problem description, and attach at least one required complaint photo. Mobile devices should open the rear camera for capture; customers may select up to five supported images. Show a preview and send the attachment metadata to the assigned mechanic or electrician.
 6. Select a payment method.
 7. Review and confirm the order.
 
 Payment methods are prototype-only. Show Indian UPI and bank net-banking options without implying a transaction occurred; the net-banking option may expand to show Razorpay's published bank list. Booking confirmation must state that no money was charged and identify the selected demo method. Do not link or save customer bank accounts; when live payments are available, send customers to provider-hosted bank authorization. Never ask users to enter card or bank credentials into VME.
+
+The home view shows guests and signed-in roles a demo preview of payment methods and tracking stages. The booking payment step and booking status view also display the tracking stages. Clearly label previews and sample bookings: VME does not process payments or provide live technician GPS tracking in this prototype.
+
+The booking wizard must let users view and select a demo payment method before confirming the booking. Require sign-in and validate booking details only when they submit; never imply that choosing a method charges the customer.
 
 ## States
 - `guest`, `customer`, `mechanic`, and `electrician` authentication states.

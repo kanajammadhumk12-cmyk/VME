@@ -199,6 +199,21 @@
           </div>
         </div>
 
+        <div class="customer-only customer-quick-actions" role="group" aria-label="Customer actions">
+          <button class="btn-primary" type="button" onclick="startNewBooking()">
+            <img class="vme-icon-image" src="https://cdn.jsdelivr.net/npm/lucide-static@0.468.0/icons/wrench.svg" alt="" aria-hidden="true">
+            <span>Book Service</span>
+          </button>
+          <button class="btn-secondary" type="button" onclick="viewCustomerPaymentMethods()">
+            <img class="vme-icon-image" src="https://cdn.jsdelivr.net/npm/lucide-static@0.468.0/icons/wallet-cards.svg" alt="" aria-hidden="true">
+            <span>Payment Methods</span>
+          </button>
+          <button class="btn-secondary" type="button" onclick="navigateTo('orders')">
+            <img class="vme-icon-image" src="https://cdn.jsdelivr.net/npm/lucide-static@0.468.0/icons/map-pin.svg" alt="" aria-hidden="true">
+            <span>View Tracking</span>
+          </button>
+        </div>
+
         <!-- Customer View: 5 Service Categories Grid -->
         <div class="customer-only">
           <div class="section-header">
@@ -272,6 +287,36 @@
             </button>
           </div>
         </div>
+
+        <section class="home-service-previews customer-only" aria-labelledby="servicePreviewsHeading">
+          <div class="section-header">
+            <h2 class="section-title" id="servicePreviewsHeading">Payment & Tracking Preview</h2>
+            <p class="section-subtitle">Explore the demo payment choices and service-tracking stages before booking.</p>
+          </div>
+          <div class="home-service-preview-grid">
+            <article class="home-service-preview-card" id="customerPaymentMethodsCard" tabindex="-1">
+              <h3>Payment methods</h3>
+              <div id="paymentMethodsPreview" class="payment-methods-preview-grid"></div>
+              <p class="payment-demo-notice" role="note">
+                Demo only. Payments are not processed, and VME never collects card or bank credentials.
+              </p>
+              <button class="btn-primary" type="button" onclick="startNewBooking()">Book Service</button>
+            </article>
+            <article class="home-service-preview-card">
+              <h3>Service tracking</h3>
+              <ol class="tracking-preview-list">
+                <li><span>1</span><div><strong>Request submitted</strong><small>Your service request is recorded.</small></div></li>
+                <li><span>2</span><div><strong>Technician assigned</strong><small>The selected technician reviews the request.</small></div></li>
+                <li><span>3</span><div><strong>On the way</strong><small>Shown as a sample tracking stage only.</small></div></li>
+                <li><span>4</span><div><strong>Arrived & service</strong><small>Service progress appears with your booking.</small></div></li>
+              </ol>
+              <p class="payment-demo-notice" role="note">
+                Demo preview only. Live technician GPS tracking is not available in this prototype.
+              </p>
+              <button class="btn-secondary" type="button" onclick="navigateTo('orders')">View Tracking</button>
+            </article>
+          </div>
+        </section>
 
         <!-- Mechanic Console Dashboard (When Mechanic role is active) -->
         <div class="mechanic-only" id="mechanicDashboardContent" style="display: none;"></div>
@@ -351,7 +396,7 @@
             <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;">
               <div>
                 <h3 style="font-size: 1.25rem; font-weight: 700;">Step 2: Select Brand and Model</h3>
-                <p style="color: var(--text-secondary); font-size: 0.88rem;">All brands and the model examples listed for this vehicle type are shown below</p>
+                <p style="color: var(--text-secondary); font-size: 0.88rem;">Select a brand and model, then enter the vehicle registration number.</p>
               </div>
               <div class="cat-badge-pill" id="currentVehicleTypeBadge"></div>
             </div>
@@ -361,6 +406,23 @@
                 <div class="form-label" style="margin-bottom: 0.75rem;">Vehicle brands and available models:</div>
                 <div class="models-grid-container" id="modelsGridContainer"></div>
               </div>
+            </div>
+            <div class="form-group vehicle-registration-field">
+              <label class="form-label" for="serviceRegistrationInput">
+                Vehicle registration number <span id="serviceRegistrationRequirement">(optional)</span>
+              </label>
+              <input
+                type="text"
+                class="form-input"
+                id="serviceRegistrationInput"
+                placeholder="e.g. KA 01 AB 1234"
+                maxlength="32"
+                autocomplete="off"
+                autocapitalize="characters"
+                aria-describedby="serviceRegistrationHelp">
+              <small id="serviceRegistrationHelp" style="color: var(--text-secondary);">
+                Enter the registration number if available. It is required for electric vehicles.
+              </small>
             </div>
           </div>
 
@@ -388,11 +450,6 @@
             <p style="color: var(--text-secondary); font-size: 0.88rem;">Provide location, problem description, and choose technician</p>
 
             <div id="step5SummaryBox" style="background: var(--bg-input); padding: 1rem 1.25rem; border-radius: var(--radius-md); margin: 1.25rem 0;"></div>
-
-            <div class="form-group" id="registrationNumberGroup">
-              <label class="form-label" for="serviceRegistrationInput">Vehicle registration number:</label>
-              <input type="text" class="form-input" id="serviceRegistrationInput" placeholder="Enter registration number">
-            </div>
 
             <div class="form-group">
               <label class="form-label" for="serviceLocationInput">Breakdown / Service Location:</label>
@@ -453,6 +510,7 @@
             <p style="color: var(--text-secondary); font-size: 0.88rem;">The labor charge depends on the time of booking. Parts and materials are separate.</p>
             <div id="laborQuoteSummary" class="settings-card" style="margin: 1rem 0; line-height: 1.7;"></div>
             <div class="payment-methods-grid" id="paymentMethodsGrid"></div>
+            <div id="bookingTrackingPreview"></div>
           </div>
 
           <!-- STEP 7: Submitted Request -> Thanks / Congratulations to Customer -->
@@ -1319,7 +1377,7 @@
 
       <div id="passwordResetContainer" style="display: none;">
         <h3 style="margin-bottom: 0.5rem;">Reset your password</h3>
-        <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1rem;">We will send a time-limited reset code to an email address or mobile number already verified on your account.</p>
+        <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1rem;">We will send a time-limited reset code to the email address or mobile number registered to your account.</p>
         <div class="form-group">
           <label class="form-label" for="resetEmailInput">Email address or mobile number</label>
           <input type="text" class="form-input" id="resetEmailInput" autocomplete="username" required>
@@ -1370,6 +1428,28 @@
         </button>
       </div>
     </div>
+  </dialog>
+
+  <dialog class="auth-modal-backdrop" id="changePasswordModal" aria-labelledby="changePasswordTitle">
+    <form class="auth-modal-card" id="changePasswordForm" onsubmit="handleChangePassword(event)">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.25rem;">
+        <h3 id="changePasswordTitle" style="font-size: 1.2rem; font-weight: 800;">Change Password</h3>
+        <button class="drawer-close-btn" type="button" aria-label="Close Change Password" onclick="closeChangePasswordModal()" style="width: 32px; height: 32px;"><img class="vme-icon-image" src="https://cdn.jsdelivr.net/npm/lucide-static@0.468.0/icons/x.svg" alt="" aria-hidden="true"></button>
+      </div>
+      <div class="form-group">
+        <label class="form-label" for="currentPasswordInput">Current password</label>
+        <input type="password" class="form-input" id="currentPasswordInput" autocomplete="current-password" maxlength="128" required>
+      </div>
+      <div class="form-group">
+        <label class="form-label" for="newPasswordInput">New password</label>
+        <input type="password" class="form-input" id="newPasswordInput" autocomplete="new-password" minlength="12" maxlength="128" required>
+      </div>
+      <div class="form-group">
+        <label class="form-label" for="confirmNewPasswordInput">Confirm new password</label>
+        <input type="password" class="form-input" id="confirmNewPasswordInput" autocomplete="new-password" minlength="12" maxlength="128" required>
+      </div>
+      <button type="submit" class="btn-primary" style="width: 100%;">Update Password</button>
+    </form>
   </dialog>
 
   <!-- ==========================================================================

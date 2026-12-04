@@ -49,6 +49,15 @@ test('registration phone pattern accepts international numbers in Unicode sets m
   assert.equal(phonePattern.test('919876500000'), false);
 });
 
+test('completed service opens a congratulations final page', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'frontend', 'js', 'app.js'), 'utf8');
+
+  assert.match(app, /Congratulations - Service Completed!/);
+  assert.match(app, /Your vehicle service has been completed successfully/);
+  assert.match(app, /state\.activeOrder\.serviceCompleted = true/);
+  assert.match(app, /state\.bookingStep = 7;\s*renderOrdersList\('past'\)/);
+});
+
 test('server routes health checks, unknown API paths, and static methods correctly', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vme-server-test-'));
   const port = await getAvailablePort();

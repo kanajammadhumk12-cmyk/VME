@@ -65,7 +65,7 @@ npm install
 npm start
 ```
 
-Open <http://localhost:3000>. VME opens in guest mode; sign-in is available from the menu and is requested for protected booking/account actions. To open VME on another device connected to the same Wi-Fi, use one of the `Share on your local network` URLs printed by the server. Keep the computer running and allow Node.js through Windows Firewall on your private network if prompted. These local-network links are not public internet links.
+Open <http://localhost:3000>. Signed-out users see the login/register dialog first; use its X button to continue as a guest. Sign-in is required for protected booking/account actions. To open VME on another device connected to the same Wi-Fi, use one of the `Share on your local network` URLs printed by the server. Keep the computer running and allow Node.js through Windows Firewall on your private network if prompted. These local-network links are not public internet links.
 
 On first start, the backend creates the SQLite database and authentication tables, and generates a private authentication secret alongside the database file. Back up the database and secret securely; the secret protects sessions and optional password-reset codes.
 

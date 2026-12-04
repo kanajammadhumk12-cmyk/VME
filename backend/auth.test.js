@@ -275,7 +275,8 @@ test('authentication registration without required verification, sessions, and p
       method: 'GET',
       cookie: registrationCookie
     });
-    assert.equal(deniedDirectoryBeforeMobile.response.status, 401);
+    assert.equal(deniedDirectoryBeforeMobile.response.status, 200);
+    assert.deepEqual(deniedDirectoryBeforeMobile.body.technicians, []);
     const customerVerified = await verifyChannel(
       registrationCookie,
       'phone',
@@ -291,7 +292,8 @@ test('authentication registration without required verification, sessions, and p
     assert.match(verified.response.headers.get('set-cookie'), /SameSite=Lax/);
 
     const anonymousDirectory = await request('/api/technicians?role=mechanic&lat=12.9716&lng=77.5946', undefined, { method: 'GET' });
-    assert.equal(anonymousDirectory.response.status, 401);
+    assert.equal(anonymousDirectory.response.status, 200);
+    assert.deepEqual(anonymousDirectory.body.technicians, []);
 
     const mechanicRegistration = await request('/api/auth/register', {
       name: 'Nearby Mechanic',
@@ -309,6 +311,17 @@ test('authentication registration without required verification, sessions, and p
       specializations: 'Bikes, EV'
     });
     assert.equal(mechanicRegistration.response.status, 201);
+    assert.equal(mechanicRegistration.body.user.emailVerified, false);
+    assert.equal(mechanicRegistration.body.user.phoneVerified, false);
+    assert.equal(mechanicRegistration.body.user.registrationVerified, true);
+    const directMechanicSession = cookieFrom(mechanicRegistration.response, 'vme_session');
+    assert.ok(directMechanicSession);
+    const directMechanicSessionStatus = await request('/api/auth/me', undefined, {
+      method: 'GET',
+      cookie: directMechanicSession
+    });
+    assert.equal(directMechanicSessionStatus.response.status, 200);
+    assert.equal(directMechanicSessionStatus.body.user.role, 'mechanic');
     const mechanicVerificationCookie = cookieFrom(mechanicRegistration.response, 'vme_verification');
     const verifiedMechanic = await finishVerification(mechanicVerificationCookie, 'mechanic@example.test');
     const mechanicCookie = verifiedMechanic.cookie;
@@ -331,6 +344,16 @@ test('authentication registration without required verification, sessions, and p
       specializations: 'BMS diagnostics'
     });
     assert.equal(electricianRegistration.response.status, 201);
+    assert.equal(electricianRegistration.body.user.emailVerified, false);
+    assert.equal(electricianRegistration.body.user.phoneVerified, false);
+    const directElectricianSession = cookieFrom(electricianRegistration.response, 'vme_session');
+    assert.ok(directElectricianSession);
+    const directElectricianSessionStatus = await request('/api/auth/me', undefined, {
+      method: 'GET',
+      cookie: directElectricianSession
+    });
+    assert.equal(directElectricianSessionStatus.response.status, 200);
+    assert.equal(directElectricianSessionStatus.body.user.role, 'electrician');
     const electricianVerificationCookie = cookieFrom(electricianRegistration.response, 'vme_verification');
     const electricianPhoneCode = await sendVerificationCode(electricianVerificationCookie, 'phone');
     assert.equal(sentSms[sentSms.length - 1].to, '+14155550135');
@@ -386,6 +409,27 @@ test('authentication registration without required verification, sessions, and p
       assert.equal(mechanic.service_area_limit, '15 km radius');
       assert.equal(mechanic.specializations, 'Bikes, EV');
 
+      const customerAccount = database.prepare(`
+        SELECT full_name, email, role FROM customers WHERE email = ?
+      `).get('user@example.test');
+      assert.deepEqual(customerAccount, {
+        full_name: 'Test User',
+        email: 'user@example.test',
+        role: 'customer'
+      });
+
+      const mechanicAccount = database.prepare(`
+        SELECT full_name, email, role, workshop_name, specializations FROM mechanics WHERE email = ?
+      `).get('mechanic@example.test');
+      assert.deepEqual(mechanicAccount, {
+        full_name: 'Nearby Mechanic',
+        email: 'mechanic@example.test',
+        role: 'mechanic',
+        workshop_name: 'Nearby Garage',
+        specializations: 'Bikes, EV'
+      });
+      assert.equal('password_hash' in mechanicAccount, false);
+
       const electrician = database.prepare(`
         SELECT users.latitude, users.longitude, users.email_verified, users.phone_verified,
           users.registration_verified, technician_profiles.*
@@ -399,6 +443,16 @@ test('authentication registration without required verification, sessions, and p
       assert.equal(electrician.registration_verified, 1);
       assert.equal(electrician.workshop_name, 'Nearby EV Electricals');
       assert.equal(electrician.specializations, 'BMS diagnostics');
+      const electricianAccount = database.prepare(`
+        SELECT full_name, email, role, workshop_name, specializations FROM electricians WHERE email = ?
+      `).get('electrician@example.test');
+      assert.deepEqual(electricianAccount, {
+        full_name: 'Nearby Electrician',
+        email: 'electrician@example.test',
+        role: 'electrician',
+        workshop_name: 'Nearby EV Electricals',
+        specializations: 'BMS diagnostics'
+      });
 
       const migratedUser = database.prepare(`
         SELECT email_verified, phone_verified, registration_verified FROM users WHERE id = 'legacy-user'
@@ -415,24 +469,54 @@ test('authentication registration without required verification, sessions, and p
     }
 
     const nearbyMechanics = await request('/api/technicians?role=mechanic&lat=12.9716&lng=77.5946', undefined, {
-      method: 'GET',
-      cookie: initialCookie
+      method: 'GET'
     });
     assert.equal(nearbyMechanics.response.status, 200);
     assert.equal(nearbyMechanics.body.technicians.length, 1);
     assert.equal(nearbyMechanics.body.technicians[0].name, 'Nearby Mechanic');
     assert.equal(nearbyMechanics.body.technicians[0].distanceKm, 0);
+    assert.deepEqual({
+      workshopName: nearbyMechanics.body.technicians[0].workshopName,
+      experienceYears: nearbyMechanics.body.technicians[0].experienceYears,
+      city: nearbyMechanics.body.technicians[0].city,
+      serviceAreaLimit: nearbyMechanics.body.technicians[0].serviceAreaLimit,
+      specializations: nearbyMechanics.body.technicians[0].specializations
+    }, {
+      workshopName: 'Nearby Garage',
+      experienceYears: 8,
+      city: 'Bengaluru',
+      serviceAreaLimit: '15 km radius',
+      specializations: 'Bikes, EV'
+    });
     assert.equal('email' in nearbyMechanics.body.technicians[0], false);
     assert.equal('phone' in nearbyMechanics.body.technicians[0], false);
+    assert.equal('latitude' in nearbyMechanics.body.technicians[0], false);
+    assert.equal('longitude' in nearbyMechanics.body.technicians[0], false);
 
     const nearbyElectricians = await request('/api/technicians?role=electrician&lat=12.9782&lng=77.6021', undefined, {
-      method: 'GET',
-      cookie: initialCookie
+      method: 'GET'
     });
     assert.equal(nearbyElectricians.response.status, 200);
     assert.equal(nearbyElectricians.body.technicians.length, 1);
     assert.equal(nearbyElectricians.body.technicians[0].name, 'Nearby Electrician');
     assert.equal(nearbyElectricians.body.technicians[0].distanceKm, 0);
+    assert.deepEqual({
+      workshopName: nearbyElectricians.body.technicians[0].workshopName,
+      experienceYears: nearbyElectricians.body.technicians[0].experienceYears,
+      city: nearbyElectricians.body.technicians[0].city,
+      serviceAreaLimit: nearbyElectricians.body.technicians[0].serviceAreaLimit,
+      specializations: nearbyElectricians.body.technicians[0].specializations
+    }, {
+      workshopName: 'Nearby EV Electricals',
+      experienceYears: 6,
+      city: 'Bengaluru',
+      serviceAreaLimit: '20 km radius',
+      specializations: 'BMS diagnostics'
+    });
+    assert.equal('email' in nearbyElectricians.body.technicians[0], false);
+    assert.equal('phone' in nearbyElectricians.body.technicians[0], false);
+    assert.equal('latitude' in nearbyElectricians.body.technicians[0], false);
+    assert.equal('longitude' in nearbyElectricians.body.technicians[0], false);
 
     const bookingRequest = {
       technicianId: verifiedMechanic.body.user.id,
@@ -470,6 +554,7 @@ test('authentication registration without required verification, sessions, and p
     const createdBooking = await request('/api/bookings', bookingRequest, { cookie: initialCookie });
     assert.equal(createdBooking.response.status, 201);
     assert.equal(createdBooking.body.booking.technician.id, verifiedMechanic.body.user.id);
+    assert.equal(createdBooking.body.booking.technician.specializations, 'Bikes, EV');
     assert.equal(createdBooking.body.booking.paymentStatus, 'demo_not_processed');
 
     const mechanicBookings = await request('/api/technician/bookings', undefined, {
@@ -514,12 +599,12 @@ test('authentication registration without required verification, sessions, and p
       method: 'GET',
       cookie: mechanicCookie
     });
-    assert.equal(technicianDirectory.response.status, 403);
+    assert.equal(technicianDirectory.response.status, 200);
     const electricianDirectory = await request('/api/technicians?role=mechanic&lat=12.9716&lng=77.5946', undefined, {
       method: 'GET',
       cookie: electricianCookie
     });
-    assert.equal(electricianDirectory.response.status, 403);
+    assert.equal(electricianDirectory.response.status, 200);
 
     const duplicatePhoneWithoutPlus = await request('/api/auth/register', {
       name: 'Third User',
@@ -621,6 +706,42 @@ test('authentication registration without required verification, sessions, and p
     assert.equal(newPassword.response.status, 200);
 
     const newPasswordCookie = cookieFrom(newPassword.response, 'vme_session');
+    const incorrectCurrentPassword = await request('/api/auth/password/change', {
+      currentPassword: 'wrong password',
+      newPassword: 'customer changed passphrase'
+    }, { cookie: newPasswordCookie });
+    assert.equal(incorrectCurrentPassword.response.status, 401);
+    const customerPasswordChange = await request('/api/auth/password/change', {
+      currentPassword: 'a brand new secure passphrase',
+      newPassword: 'customer changed passphrase'
+    }, { cookie: newPasswordCookie });
+    assert.equal(customerPasswordChange.response.status, 200);
+    const mechanicPasswordChange = await request('/api/auth/password/change', {
+      currentPassword: 'correct horse battery staple',
+      newPassword: 'mechanic changed passphrase'
+    }, { cookie: mechanicCookie });
+    assert.equal(mechanicPasswordChange.response.status, 200);
+    const electricianPasswordChange = await request('/api/auth/password/change', {
+      currentPassword: 'electrician reset passphrase',
+      newPassword: 'electrician changed passphrase'
+    }, { cookie: cookieFrom(electricianLogin.response, 'vme_session') });
+    assert.equal(electricianPasswordChange.response.status, 200);
+    const activeCustomerSession = await request('/api/auth/me', undefined, {
+      method: 'GET',
+      cookie: newPasswordCookie
+    });
+    const activeMechanicSession = await request('/api/auth/me', undefined, {
+      method: 'GET',
+      cookie: mechanicCookie
+    });
+    const activeElectricianSession = await request('/api/auth/me', undefined, {
+      method: 'GET',
+      cookie: cookieFrom(electricianLogin.response, 'vme_session')
+    });
+    assert.equal(activeCustomerSession.response.status, 200);
+    assert.equal(activeMechanicSession.response.status, 200);
+    assert.equal(activeElectricianSession.response.status, 200);
+
     const duplicateEmailChange = await request('/api/auth/contact/change', {
       channel: 'email',
       value: 'mechanic@example.test'
@@ -656,7 +777,7 @@ test('authentication registration without required verification, sessions, and p
 
     const changedEmailLogin = await request('/api/auth/login', {
       emailOrPhone: 'updated-customer@example.test',
-      password: 'a brand new secure passphrase',
+      password: 'customer changed passphrase',
       role: 'customer'
     });
     assert.equal(changedEmailLogin.response.status, 200);

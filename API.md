@@ -21,6 +21,7 @@ All JSON endpoints return `application/json` and do not cache responses.
 | POST | `/api/auth/logout` | Clear the current session |
 | POST | `/api/auth/password-reset/request` | Send a reset code to the supplied registered email or mobile |
 | POST | `/api/auth/password-reset/complete` | Change password and invalidate sessions |
+| POST | `/api/auth/password/change` | Change the signed-in user's password after checking the current password |
 | POST | `/api/auth/contact/change` | Start email or mobile change and send a verification code |
 | POST | `/api/auth/contact/verify` | Verify and apply a pending contact change |
 | POST | `/api/auth/contact/cancel` | Cancel a pending contact change |
@@ -33,7 +34,7 @@ The static application and public browsing are available to guests. Booking and 
 
 Registration accepts `name`, `username`, `email`, `phone`, `password`, and `role`. Phone numbers must include an international `+` country code. Mechanic and electrician registrations also require valid `latitude` and `longitude` coordinates and `workshopName`, `experienceYears`, `city`, `serviceAreaLimit`, and `specializations`. Coordinates are stored with the user; technician details are stored in `technician_profiles`. Duplicate usernames, email addresses, and mobile numbers are rejected.
 
-Each customer, mechanic, or electrician has a separate account and server-side session. Registration immediately creates an active account; no email or mobile verification is required to register or sign in. Email and phone fields are still required as account contact and login identifiers. Multiple users may be registered and signed in independently from different browsers/devices. Each account has one role; login rejects a role that does not match the account, and technician discovery is restricted to customers.
+Each customer, mechanic, or electrician has a separate account and server-side session. Registration immediately creates an active account; no email or mobile verification is required to register or sign in. Email and phone fields are still required as account contact and login identifiers. Multiple users may be registered and signed in independently from different browsers/devices. Each account has one role; login rejects a role that does not match the account.
 
 Registration returns the user and a full `vme_session` cookie immediately. The legacy registration-verification endpoints remain available for compatibility but are not part of registration or sign-in and do not gate access. Optional code delivery is used for account recovery or contact changes.
 
@@ -43,15 +44,17 @@ Login accepts `{ "emailOrPhone": "...", "password": "...", "role": "...", "remem
 
 Password reset accepts `{ "emailOrPhone": "..." }` (or `email`) at `/api/auth/password-reset/request`; completion accepts `{ "emailOrPhone": "...", "code": "123456", "password": "..." }`. Reset codes go to the matching registered contact; email reset codes expire after ten minutes, while mobile reset is checked through Twilio Verify with a ten-minute local limit. Both channels enforce a 60-second resend cooldown and five incorrect attempts.
 
+Signed-in users can change their password without an OTP by posting `{ "currentPassword": "...", "newPassword": "..." }` to `/api/auth/password/change`. The current password is required; the active session is retained and other sessions are revoked.
+
 For account contact changes, submit `{ "channel": "email|phone", "value": "..." }` to `/api/auth/contact/change`, verify the delivered code through `/api/auth/contact/verify` using `{ "channel": "...", "code": "123456" }`, or cancel through `/api/auth/contact/cancel`. A changed contact is not applied until successfully verified.
 
 ## Technician directory
 
 `GET /api/technicians?role=mechanic|electrician&lat=<latitude>&lng=<longitude>`
 
-- Requires an authenticated customer session.
+- Public; sign-in is not required to browse and select a technician.
 - Returns registered technicians within 25 km.
-- Each result contains `id`, `name`, `role`, and `distanceKm`.
+- Each result contains `id`, `name`, `role`, `workshopName`, `experienceYears`, `city`, `serviceAreaLimit`, `specializations`, and `distanceKm`.
 - Email and phone values are intentionally omitted.
 
 ## Bookings
