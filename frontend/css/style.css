@@ -612,7 +612,7 @@ button {
   justify-content: center;
   gap: 4px;
   flex: 1;
-  max-width: 90px;
+  max-width: 84px;
   height: 100%;
   color: var(--text-muted);
   cursor: pointer;
