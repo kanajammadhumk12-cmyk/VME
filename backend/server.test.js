@@ -58,6 +58,22 @@ test('completed service opens a congratulations final page', () => {
   assert.match(app, /state\.bookingStep = 7;\s*renderOrdersList\('past'\)/);
 });
 
+test('bottom navigation does not duplicate the repair entry', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'frontend', 'index.html'), 'utf8');
+  const navbar = html.match(/<nav class="base-navbar"[\s\S]*?<\/nav>/)?.[0] || '';
+
+  assert.ok(navbar);
+  assert.doesNotMatch(navbar, /data-view="repair"/);
+});
+
+test('side drawer does not expose a separate repair entry', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'frontend', 'index.html'), 'utf8');
+  const drawer = html.match(/<aside class="side-drawer"[\s\S]*?<\/aside>/)?.[0] || '';
+
+  assert.ok(drawer);
+  assert.doesNotMatch(drawer, /data-view="repair"/);
+});
+
 test('server routes health checks, unknown API paths, and static methods correctly', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vme-server-test-'));
   const port = await getAvailablePort();

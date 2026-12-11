@@ -107,7 +107,7 @@
         </li>
         <li class="drawer-menu-item" data-view="orders">
           <span class="menu-icon">📦</span>
-          <span>Orders & Live Tracking</span>
+          <span>Orders & Live Radar</span>
           <span class="menu-badge">1 Active</span>
         </li>
         <li class="drawer-menu-item" data-view="offers">
@@ -199,7 +199,7 @@
           </div>
         </div>
 
-        <div class="customer-only customer-quick-actions" role="group" aria-label="Customer actions">
+        <fieldset class="customer-only customer-quick-actions" aria-label="Customer actions">
           <button class="btn-primary" type="button" onclick="startNewBooking()">
             <img class="vme-icon-image" src="https://cdn.jsdelivr.net/npm/lucide-static@0.468.0/icons/wrench.svg" alt="" aria-hidden="true">
             <span>Book Service</span>
@@ -212,7 +212,7 @@
             <img class="vme-icon-image" src="https://cdn.jsdelivr.net/npm/lucide-static@0.468.0/icons/map-pin.svg" alt="" aria-hidden="true">
             <span>View Tracking</span>
           </button>
-        </div>
+        </fieldset>
 
         <!-- Customer View: 5 Service Categories Grid -->
         <div class="customer-only">
@@ -554,18 +554,18 @@
            ========================================================================== -->
       <section class="app-view" id="view-orders">
         <div class="section-header">
-          <h2 class="section-title"><img class="vme-icon-image" src="https://cdn.jsdelivr.net/npm/lucide-static@0.468.0/icons/package.svg" alt="" aria-hidden="true"> <span>Service Bookings & Radar</span></h2>
+          <h2 class="section-title"><img class="vme-icon-image" src="https://cdn.jsdelivr.net/npm/lucide-static@0.468.0/icons/package.svg" alt="" aria-hidden="true"> <span>Orders & Live Radar</span></h2>
           <p class="section-subtitle">Live ongoing dispatch tracking and service invoice history</p>
         </div>
 
-        <div style="display: flex; gap: 8px; margin-bottom: 1.5rem;">
-          <button class="btn-primary" id="ordersTabActive" style="flex: 1; padding: 10px;">
+        <fieldset class="orders-tabs" aria-label="Booking history">
+            <button class="btn-primary" id="ordersTabActive" type="button" aria-pressed="true">
             ● Active Bookings
           </button>
-          <button class="btn-secondary" id="ordersTabPast" style="flex: 1; padding: 10px;">
+            <button class="btn-secondary" id="ordersTabPast" type="button" aria-pressed="false">
             Past Service History
           </button>
-        </div>
+        </fieldset>
 
         <div id="ordersListContainer"></div>
       </section>
@@ -712,7 +712,7 @@
               </select>
             </div>
             <div class="verification-edit-row">
-              <input class="form-input" id="securityContactValue" type="email" autocomplete="email" placeholder="New email address">
+              <input class="form-input" id="securityContactValue" type="email" autocomplete="email" aria-label="New contact value" placeholder="New email address">
               <button type="button" class="btn-secondary" onclick="requestContactChange()">Send verification code</button>
             </div>
             <div class="form-group" id="securityContactOtpArea" hidden>
@@ -974,7 +974,7 @@
          BASE NAVIGATION BAR (Fixed at bottom on mobile / floating dock on desktop)
          ========================================================================== -->
     <nav class="base-navbar" id="baseNavbar" aria-label="Bottom Navigation">
-      <div class="base-nav-item active" data-view="home" title="Home">
+      <div class="base-nav-item active" data-view="home" title="Home" aria-current="page">
         <span class="base-nav-icon">🏠</span>
         <span class="base-nav-label">Home</span>
       </div>
@@ -982,12 +982,6 @@
         <span class="base-nav-icon">🚘</span>
         <span class="base-nav-label">Vehicle</span>
       </div>
-
-      <div class="base-nav-item" data-view="repair" title="Diagnostics & Repair">
-        <span class="base-nav-icon">&#128295;</span>
-        <span class="base-nav-label">Repair</span>
-      </div>
-
       <!-- Center Floating SOS Button -->
       <button class="base-nav-sos-btn" id="baseSosBtn" title="Emergency SOS" aria-label="Emergency SOS">
         <span class="sos-icon">🚨</span>
@@ -998,9 +992,9 @@
         <span class="base-nav-icon">🛠️</span>
         <span class="base-nav-label">Service</span>
       </div>
-      <div class="base-nav-item" data-view="repair" title="Diagnostics & Repair">
-        <span class="base-nav-icon">🔧</span>
-        <span class="base-nav-label">Repair</span>
+      <div class="base-nav-item" data-view="orders" title="Orders & Live Radar">
+        <span class="base-nav-icon">📡</span>
+        <span class="base-nav-label">Orders</span>
       </div>
       <div class="base-nav-item" data-view="profile" title="Profile">
         <span class="base-nav-icon">👤</span>
@@ -1322,20 +1316,20 @@
               <h4 id="emailVerificationTitle">Email address</h4>
               <p id="verificationEmailAddress"></p>
             </div>
-            <span class="verification-status" id="emailVerificationStatus" role="status">Not verified</span>
+            <output class="verification-status" id="emailVerificationStatus">Not verified</output>
           </div>
           <div class="verification-actions">
             <button type="button" class="btn-secondary" id="sendEmailVerificationButton" onclick="sendAccountVerificationCode('email')">Verify Email</button>
             <span class="verification-countdown" id="emailVerificationCountdown" aria-live="polite"></span>
           </div>
           <div class="verification-edit-row" id="emailCorrectionRow">
-            <input type="email" class="form-input" id="correctEmailInput" autocomplete="email" placeholder="Correct email address">
+            <input type="email" class="form-input" id="correctEmailInput" autocomplete="email" aria-label="Correct email address" placeholder="Correct email address">
             <button type="button" class="btn-secondary" onclick="correctPendingContact('email')">Update Email</button>
           </div>
           <div class="otp-challenge" id="emailOtpChallenge" hidden>
-            <label class="form-label">Enter the 6-digit email code</label>
+            <label class="form-label" for="emailOtpDigit1">Enter the 6-digit email code</label>
             <div class="otp-input-row" data-otp-channel="email" aria-label="Email verification code">
-              <input class="otp-digit" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" aria-label="Email code digit 1">
+              <input class="otp-digit" id="emailOtpDigit1" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" aria-label="Email code digit 1">
               <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="Email code digit 2">
               <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="Email code digit 3">
               <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="Email code digit 4">
@@ -1352,20 +1346,20 @@
               <h4 id="phoneVerificationTitle">Mobile number</h4>
               <p id="verificationPhoneNumber"></p>
             </div>
-            <span class="verification-status" id="phoneVerificationStatus" role="status">Not verified</span>
+            <output class="verification-status" id="phoneVerificationStatus">Not verified</output>
           </div>
           <div class="verification-actions">
             <button type="button" class="btn-secondary" id="sendPhoneVerificationButton" onclick="sendAccountVerificationCode('phone')">Verify Mobile</button>
             <span class="verification-countdown" id="phoneVerificationCountdown" aria-live="polite"></span>
           </div>
           <div class="verification-edit-row" id="phoneCorrectionRow">
-            <input type="tel" class="form-input" id="correctPhoneInput" autocomplete="tel" placeholder="+91 98765 43210">
+            <input type="tel" class="form-input" id="correctPhoneInput" autocomplete="tel" aria-label="Correct mobile number" placeholder="+91 98765 43210">
             <button type="button" class="btn-secondary" onclick="correctPendingContact('phone')">Update Mobile</button>
           </div>
           <div class="otp-challenge" id="phoneOtpChallenge" hidden>
-            <label class="form-label">Enter the 6-digit SMS code</label>
+            <label class="form-label" for="phoneOtpDigit1">Enter the 6-digit SMS code</label>
             <div class="otp-input-row" data-otp-channel="phone" aria-label="Mobile verification code">
-              <input class="otp-digit" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" aria-label="SMS code digit 1">
+              <input class="otp-digit" id="phoneOtpDigit1" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" aria-label="SMS code digit 1">
               <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="SMS code digit 2">
               <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="SMS code digit 3">
               <input class="otp-digit" type="text" inputmode="numeric" maxlength="1" aria-label="SMS code digit 4">
