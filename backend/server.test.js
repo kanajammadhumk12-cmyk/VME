@@ -58,12 +58,21 @@ test('completed service opens a congratulations final page', () => {
   assert.match(app, /state\.bookingStep = 7;\s*renderOrdersList\('past'\)/);
 });
 
-test('bottom navigation does not duplicate the repair entry', () => {
+test('bottom navigation has one Repair entry in the requested order', () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'frontend', 'index.html'), 'utf8');
   const navbar = html.match(/<nav class="base-navbar"[\s\S]*?<\/nav>/)?.[0] || '';
 
   assert.ok(navbar);
-  assert.doesNotMatch(navbar, /data-view="repair"/);
+  const navOrder = [...navbar.matchAll(/class="base-nav-item[^"]*" data-view="([^"]+)"|<button class="base-nav-sos-btn"/g)]
+    .map(match => match[1] || 'sos');
+  assert.deepEqual(navOrder, ['home', 'vehicle', 'sos', 'service', 'repair', 'profile']);
+  assert.equal((navbar.match(/data-view="repair"/g) || []).length, 1);
+  assert.match(navbar, /id="baseSosBtn"/);
+
+  const app = fs.readFileSync(path.join(__dirname, '..', 'frontend', 'js', 'app.js'), 'utf8');
+  assert.match(app, /const baseNavItems = document\.querySelectorAll\('\.base-nav-item'\)/);
+  assert.match(app, /if \(viewId === 'repair'\) renderRepairDiagnosticView\(\)/);
+  assert.match(html, /id="view-repair"/);
 });
 
 test('side drawer does not expose a separate repair entry', () => {
